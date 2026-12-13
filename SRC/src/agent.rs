@@ -418,7 +418,7 @@ fn flush(
             clock.subdomain.clone().unwrap_or_else(dash),
             clock.message_summary(),
             diagnostics
-                .verdict(&clock.key, clock.grandmaster)
+                .verdict_on(&clock.key, clock.grandmaster, Some(&clock.interface))
                 .label()
                 .to_string(),
             "identified".to_string(),

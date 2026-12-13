@@ -409,7 +409,7 @@ fn print_summary(
 /// Why lines and not a table: a clock heard for four seconds has only half of the measurements, and a table would
 /// show the missing half as zeros.
 fn print_clock_diagnostics(diagnostics: &Diagnostics, record: &apkaudio_ptp::monitor::ClockRecord) {
-    let verdict = diagnostics.verdict(&record.key, record.grandmaster);
+    let verdict = diagnostics.verdict_on(&record.key, record.grandmaster, Some(&record.interface));
     println!(
         "│  sync health  {} — {}",
         verdict.label(),

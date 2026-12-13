@@ -364,17 +364,35 @@ impl ElectionWatch {
     }
 
     /// Gives the claim of a grandmaster identity in a domain, on any NIC.
-    /// Why: the holdover verdict (diagnostics.rs) uses it.
+    /// Why: the tests and single-NIC callers use it.
     pub fn claim(
         &self,
         domain: u8,
         variant: Variant,
         identity: &[u8; 8],
     ) -> Option<&GrandmasterClaim> {
-        self.domains
-            .values()
-            .filter(|e| e.domain == domain && e.variant == variant)
-            .find_map(|e| e.claims.get(identity))
+        self.claim_on(None, domain, variant, identity)
+    }
+
+    /// Gives the claim of a grandmaster identity in a domain on one NIC; `None` takes the claim on any NIC.
+    /// Why: the holdover verdict (diagnostics.rs) uses the NIC of the port, as the election does.
+    pub fn claim_on(
+        &self,
+        interface: Option<&str>,
+        domain: u8,
+        variant: Variant,
+        identity: &[u8; 8],
+    ) -> Option<&GrandmasterClaim> {
+        match interface {
+            Some(_) => self
+                .domain_on(interface, domain, variant)
+                .and_then(|e| e.claims.get(identity)),
+            None => self
+                .domains
+                .values()
+                .filter(|e| e.domain == domain && e.variant == variant)
+                .find_map(|e| e.claims.get(identity)),
+        }
     }
 }
 

@@ -162,18 +162,21 @@ impl Diagnostics {
         totals
     }
 
-    /// Gives the sync state of this port as one word.
+    /// Gives the verdict against the election of the domain on any NIC. For the tests only.
     ///
-    /// Why: the agent and the monitor show one word for each port. The checks go from the worst to the best, and the
-    /// first condition that is true is the answer. Thus a contested domain never shows as only jittery.
+    /// Why test-only: a caller with a clock must give the clock's NIC (`verdict_on`). With no NIC, a master change on
+    /// one NIC can show as `unstable` on a clock of an other NIC (issue #1).
+    #[cfg(test)]
     pub fn verdict(&self, key: &PortKey, grandmaster: Option<[u8; 8]>) -> Verdict {
         self.verdict_on(key, grandmaster, None)
     }
 
-    /// Gives the verdict against the election on the NIC that heard the port.
+    /// Gives the sync state of this port as one word, against the election on the NIC that heard the port.
     ///
-    /// Why: two PTP networks on one domain, on two NICs, are not contested. With `interface` = None, it uses the
-    /// domain on any NIC.
+    /// Why: the agent, the monitor and the report show one word for each port. The checks go from the worst to the
+    /// best, and the first condition that is true is the answer. Thus a contested domain never shows as only jittery.
+    /// Two PTP networks on one domain, on two NICs, are not contested. Thus the callers give the clock's NIC. With
+    /// `interface` = None, it uses the domain on any NIC.
     pub fn verdict_on(
         &self,
         key: &PortKey,
@@ -191,7 +194,7 @@ impl Diagnostics {
         if let Some(identity) = grandmaster
             && self
                 .election
-                .claim(key.domain, key.variant, &identity)
+                .claim_on(interface, key.domain, key.variant, &identity)
                 .is_some_and(|claim| claim.in_holdover())
         {
             return Verdict::Holdover;
@@ -429,5 +432,75 @@ mod tests {
         diagnostics.retain_ports(|_| false);
         assert!(diagnostics.arrival.streams.is_empty());
         assert!(diagnostics.offset.masters.is_empty());
+    }
+
+    /// Makes capture data at `at`, heard on the NIC `interface`.
+    /// Why: the two-NIC tests give each packet its NIC, as IP_PKTINFO does.
+    fn meta_on(at: Instant, interface: &str) -> Meta {
+        Meta {
+            interface: interface.into(),
+            ..meta(at)
+        }
+    }
+
+    /// Feeds two PTP networks on domain 0, one on each NIC. On `eth-b`, GM announces with `class_b` and sends Sync.
+    /// On `eth-a`, OTHER announces once at the start, and GM (class `class_a`) announces each second.
+    /// Why: the two-NIC tests show that a change on one NIC does not change the verdict of a clock on the other NIC.
+    fn two_networks(diagnostics: &mut Diagnostics, start: Instant, class_a: u8, class_b: u8) {
+        for step in 0..40u16 {
+            let at = start + Duration::from_secs_f64(0.125 * f64::from(step));
+            if step == 0 {
+                diagnostics.observe(&announce(OTHER, OTHER, 6), &meta_on(at, "eth-a"));
+            }
+            if step % 8 == 0 {
+                diagnostics.observe(&announce(GM, GM, class_a), &meta_on(at, "eth-a"));
+                diagnostics.observe(&announce(GM, GM, class_b), &meta_on(at, "eth-b"));
+            }
+            diagnostics.observe(&sync(GM, step), &meta_on(at, "eth-b"));
+        }
+    }
+
+    /// A change of master on NIC A must not make a clock on NIC B unstable (issue #1). Before the fix, the agent and
+    /// the monitor took the election of any NIC, in HashMap order.
+    #[test]
+    fn a_master_change_on_one_nic_does_not_touch_the_other_nic() {
+        let mut diagnostics = Diagnostics::default();
+        let start = Instant::now();
+        two_networks(&mut diagnostics, start, 6, 6);
+        let key = PortKey::of(&sync(GM, 0));
+        // On eth-a: OTHER is elected first, GM wins, then OTHER times out. Two changes and one claim: unstable.
+        let a = diagnostics
+            .election
+            .domain_on(Some("eth-a"), 0, Variant::V2Udp)
+            .unwrap();
+        assert_eq!(a.changes, 2);
+        assert!(!a.unresolved());
+        assert_eq!(
+            diagnostics.verdict_on(&key, Some(GM), Some("eth-a")),
+            Verdict::Unstable
+        );
+        assert_eq!(
+            diagnostics.verdict_on(&key, Some(GM), Some("eth-b")),
+            Verdict::Stable
+        );
+    }
+
+    /// A grandmaster in holdover on NIC A must not put the same identity on NIC B in holdover.
+    /// Why: the holdover check uses the claim on the clock's NIC, as the election check does.
+    #[test]
+    fn holdover_on_one_nic_does_not_touch_the_other_nic() {
+        let mut diagnostics = Diagnostics::default();
+        let start = Instant::now();
+        two_networks(&mut diagnostics, start, 7, 6);
+        let key = PortKey::of(&sync(GM, 0));
+        assert_eq!(
+            diagnostics.verdict_on(&key, Some(GM), Some("eth-b")),
+            Verdict::Stable
+        );
+        let a = diagnostics
+            .election
+            .claim_on(Some("eth-a"), 0, Variant::V2Udp, &GM)
+            .unwrap();
+        assert!(a.in_holdover());
     }
 }
