@@ -1,31 +1,37 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! The capture loop shared by the live monitor and the MQTT agent.
+//! The capture loop that the live monitor and the MQTT agent share.
 //!
-//! Polls every transport in turn, parses whatever arrives, correlates it into
-//! exchanges, and hands each observation to a callback. Keeping the loop here
-//! rather than in the binary means the agent and the CLI see byte-for-byte the
-//! same stream — a monitor that showed something the agent did not publish
-//! would be a debugging tool that lies.
+//! The loop polls each transport in turn, parses each payload that comes, pairs the messages into exchanges, and
+//! gives each observation to a callback.
+//!
+//! Why a separate file: the loop is here and not in a binary, so that the agent and the CLI see the same stream,
+//! byte for byte. A monitor that showed a message that the agent did not publish would be a debugging tool that
+//! gives false information. bin/ptp-monitor.rs, agent.rs and the Ward-Beck Audio Tap (apps/aoip/src/ptp_apk.rs)
+//! call `run_paced` or `run`. The clock table is in clocks.rs; this file re-exports it.
 
-use crate::flow::{Correlation, FlowTracker, PortKey};
-use crate::message::{self, PtpMessage, Variant};
+pub use crate::clocks::{ClockRecord, ClockTable};
+use crate::flow::{Correlation, FlowTracker};
+use crate::message::{self, PtpMessage};
 use crate::net::{self, Captured, L2Capture, UdpCapture};
 use crate::v1::{self, V1Message};
-use std::collections::HashMap;
 use std::time::{Instant, SystemTime};
 
 /// One parsed observation from the wire.
+///
+/// Why: the callback of the loop gets v2, v1 and undecodable payloads as one type.
 pub enum Observation {
-    /// A PTPv2 or gPTP message, with the exchange it completed (if any).
+    /// A PTPv2 or gPTP message, with the exchange that it completed (if any).
     V2(Box<PtpMessage>, Option<Correlation>, Meta),
-    /// A PTPv1 message. Kept separate because it shares no structure with v2.
+    /// A PTPv1 message. It is separate because it has no structure in common with v2.
     V1(Box<V1Message>, Meta),
-    /// Something arrived on a PTP transport that is not PTP we understand.
+    /// A payload came on a PTP transport, but it is not PTP that the parser knows.
     Undecodable { reason: String, meta: Meta },
 }
 
-/// Where an observation came from.
+/// The origin of an observation: the source, the port, the NIC and the arrival time.
+///
+/// Why: the clock table, the diagnostics and the monitor's lines need to know where and when a message came.
 #[derive(Debug, Clone)]
 pub struct Meta {
     pub source: String,
@@ -34,28 +40,27 @@ pub struct Meta {
     pub at: Instant,
     /// The same arrival as `at`, on the wall clock.
     ///
-    /// Both, and not one: `Instant` is monotonic and is what intervals must be
-    /// measured with, but it has no epoch, and comparing an arrival against a
-    /// master's `originTimestamp` needs one. A diagnostic that measured
-    /// intervals on the wall clock would report an NTP step as a Sync that
-    /// arrived a second early.
+    /// Why both: `Instant` is monotonic, and intervals must use it. But it has no epoch, and a comparison of an
+    /// arrival against a master's `originTimestamp` needs one. A diagnostic that measured intervals on the wall clock
+    /// would show an NTP step as a Sync that came one second early.
     pub wall: SystemTime,
 }
 
-/// Which transports actually opened.
+/// The transports that opened, the NICs, and the reasons for the transports that did not open.
+///
+/// Why: the loop polls the sockets in this set, and the agent reports `partial` from `problems`.
 pub struct Transports {
     pub udp: Vec<UdpCapture>,
     pub l2: Option<L2Capture>,
     pub interfaces: Vec<(String, u32, [u8; 6], std::net::Ipv4Addr)>,
-    /// Human-readable notes about what failed to open and why. Reported rather
-    /// than swallowed: hearing only gPTP because the UDP bind was refused is a
-    /// legitimate partial result *provided it says so*.
+    /// Notes for a person: what did not open, and why. They are reported, not hidden. Only gPTP because the UDP bind
+    /// was refused is a correct partial result, *if it tells so*.
     pub problems: Vec<String>,
 }
 
 impl Transports {
-    /// Open everything that will open. Never fails outright — a partial
-    /// capture is still useful, and the caller decides whether it is enough.
+    /// Opens each transport that opens. It never fails as a whole. Why: a partial capture is still useful, and the
+    /// caller decides if it is sufficient.
     pub fn open() -> Self {
         let interfaces = net::list_interfaces().unwrap_or_default();
         let mut problems = Vec::new();
@@ -90,10 +95,12 @@ impl Transports {
         }
     }
 
+    /// Tells if at least one transport opened. Why: a caller with no transport reports the failure and stops.
     pub fn any_open(&self) -> bool {
         !self.udp.is_empty() || self.l2.is_some()
     }
 
+    /// Gives the name of the NIC with index `index`, or "?". Why: the L2 socket gives only the index.
     fn interface_name(&self, index: u32) -> String {
         self.interfaces
             .iter()
@@ -103,11 +110,10 @@ impl Transports {
     }
 }
 
-/// Parse one captured payload into an observation.
+/// Parses one captured payload into an observation, and feeds a v2 message to the flow tracker.
 ///
-/// The version discrimination lives here because it is the crux of a mixed
-/// network: v1 and v2 arrive on the same socket, from the same group, on the
-/// same port, and only the leading bytes tell them apart.
+/// Why the version check is here: it is the main problem of a mixed network. v1 and v2 come on the same socket, from
+/// the same group, on the same port. Only the first bytes tell them apart.
 pub fn classify(
     cap: &Captured,
     tracker: &mut FlowTracker,
@@ -144,8 +150,9 @@ pub fn classify(
     }
 }
 
-/// Run the capture loop until `should_stop` returns true, invoking `on` for
-/// every observation.
+/// Runs the capture loop until `should_stop` returns true. It calls `on` for each observation.
+///
+/// Why: a caller that needs no pulse (see `run_paced`) uses this simpler form.
 pub fn run<F, S>(transports: &Transports, tracker: &mut FlowTracker, mut on: F, should_stop: S)
 where
     F: FnMut(Observation),
@@ -163,14 +170,12 @@ where
     )
 }
 
-/// The capture loop with a pulse: `on(Some(obs))` for every observation, and
-/// `on(None)` once at the end of every pass, packets or not.
+/// Runs the capture loop with a pulse: `on(Some(obs))` for each observation, and `on(None)` one time at the end of
+/// each pass, with or without packets.
 ///
-/// A pass turns at least every 200 ms (each socket's read timeout), so the
-/// `None` call is the one place periodic work can live that still runs when
-/// every PTP packet has stopped. Work driven only by `Some` stops with the
-/// traffic — and "all traffic stopped" is exactly when a silent grandmaster
-/// has to be retired (LOOSE-plugin-ptp-in-agentrs-the).
+/// Why: a pass turns at least each 200 ms (the read timeout of each socket). Thus the `None` call is the one place for
+/// periodic work that still runs when all PTP packets stop. Work that only `Some` starts stops with the traffic. But
+/// when all traffic stops, the agent must retire a silent grandmaster (LOOSE-plugin-ptp-in-agentrs-the).
 pub fn run_paced<F, S>(
     transports: &Transports,
     tracker: &mut FlowTracker,
@@ -213,347 +218,23 @@ pub fn run_paced<F, S>(
         on(None);
 
         if idle {
-            // Every socket has a 200ms read timeout, so an idle pass has
-            // already slept. This only avoids a hot spin if they all return
-            // immediately for some reason.
+            // Each socket has a 200 ms read timeout, so an idle pass has already slept. This sleep only prevents a
+            // hot loop if all sockets return at once for some reason.
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-    }
-}
-
-/// A clock seen on the network, accumulated across messages.
-#[derive(Debug, Clone)]
-pub struct ClockRecord {
-    pub key: PortKey,
-    pub variant: Variant,
-    pub domain: u8,
-    /// From Announce: the grandmaster this clock reports following.
-    pub grandmaster: Option<[u8; 8]>,
-    pub grandmaster_class: Option<u8>,
-    pub grandmaster_accuracy: Option<u8>,
-    pub time_source: Option<u8>,
-    pub steps_removed: Option<u16>,
-    pub priority1: Option<u8>,
-    pub priority2: Option<u8>,
-    pub utc_offset: Option<i16>,
-    /// True once a two-step Sync has been seen from this port.
-    pub two_step: bool,
-    pub sync_interval: Option<f64>,
-    pub announce_interval: Option<f64>,
-    pub message_counts: HashMap<&'static str, u64>,
-    /// PTPv1 only: the subdomain NAME (`_DFLT`, `_ALT1`…). v1 has no numeric
-    /// domain, so the name is the authoritative identifier and the numeric
-    /// `domain` field is a display convenience mapped from it.
-    pub subdomain: Option<String>,
-    pub source: String,
-    pub interface: String,
-    pub last_seen: Instant,
-}
-
-impl ClockRecord {
-    fn new(key: PortKey, meta: &Meta) -> Self {
-        Self {
-            key,
-            variant: key.variant,
-            domain: key.domain,
-            grandmaster: None,
-            grandmaster_class: None,
-            grandmaster_accuracy: None,
-            time_source: None,
-            steps_removed: None,
-            priority1: None,
-            priority2: None,
-            utc_offset: None,
-            two_step: false,
-            sync_interval: None,
-            announce_interval: None,
-            message_counts: HashMap::new(),
-            subdomain: None,
-            source: meta.source.clone(),
-            interface: meta.interface.clone(),
-            last_seen: meta.at,
-        }
-    }
-
-    /// Is this port claiming to be the grandmaster itself?
-    pub fn is_grandmaster(&self) -> bool {
-        self.steps_removed == Some(0)
-    }
-
-    /// Message mix, e.g. `Sync ×15, Follow_Up ×14`.
-    ///
-    /// This is what makes a row with no Announce data still worth reading: a
-    /// port emitting only `Pdelay_Req` is a very different thing from one
-    /// emitting Sync and Follow_Up, and without it both render as a line of
-    /// dashes that looks like a broken parser.
-    pub fn message_summary(&self) -> String {
-        let mut counts: Vec<(&&str, &u64)> = self.message_counts.iter().collect();
-        counts.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
-        counts
-            .iter()
-            .map(|(k, v)| format!("{k} ×{v}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    /// The NAMES of the message types heard from this port, sorted — the set,
-    /// not the counts. What the port's `DeviceRecord` carries
-    /// (`extra.ptp.messageTypes`): the counts move every packet and would
-    /// rewrite the record on every heartbeat; the set changes only when the
-    /// port starts or stops speaking a kind of message.
-    pub fn message_types(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.message_counts.keys().map(|k| k.to_string()).collect();
-        names.sort();
-        names
-    }
-}
-
-/// Accumulates per-port state from the observation stream.
-#[derive(Default)]
-pub struct ClockTable {
-    pub clocks: HashMap<PortKey, ClockRecord>,
-}
-
-impl ClockTable {
-    pub fn record(&mut self, msg: &PtpMessage, meta: &Meta) -> &ClockRecord {
-        let key = PortKey::of(msg);
-        let entry = self
-            .clocks
-            .entry(key)
-            .or_insert_with(|| ClockRecord::new(key, meta));
-        entry.last_seen = meta.at;
-        entry.source = meta.source.clone();
-        if meta.interface != "udp" {
-            entry.interface = meta.interface.clone();
-        }
-        *entry
-            .message_counts
-            .entry(msg.message_type.label())
-            .or_insert(0) += 1;
-
-        match msg.message_type {
-            message::MessageType::Sync => {
-                entry.two_step = msg.is_two_step();
-                entry.sync_interval = Some(msg.interval_secs());
-            }
-            message::MessageType::Announce => {
-                entry.announce_interval = Some(msg.interval_secs());
-                if let Some(a) = &msg.announce {
-                    entry.grandmaster = Some(a.grandmaster_identity);
-                    entry.grandmaster_class = Some(a.grandmaster_quality.class);
-                    entry.grandmaster_accuracy = Some(a.grandmaster_quality.accuracy);
-                    entry.time_source = Some(a.time_source);
-                    entry.steps_removed = Some(a.steps_removed);
-                    entry.priority1 = Some(a.grandmaster_priority1);
-                    entry.priority2 = Some(a.grandmaster_priority2);
-                    entry.utc_offset = Some(a.current_utc_offset);
-                }
-            }
-            _ => {}
-        }
-        &self.clocks[&key]
-    }
-
-    /// Record a PTPv1 message.
-    ///
-    /// v1 identifies a clock by a 6-byte UUID rather than a 64-bit clock
-    /// identity, so it is widened with the same `FF:FE` splice PTPv2 uses. That
-    /// is what lets one physical box running both stacks appear as one device
-    /// instead of two unrelated identifiers — the whole point of watching v1
-    /// and v2 on one NIC.
-    pub fn record_v1(&mut self, msg: &V1Message, meta: &Meta) -> &ClockRecord {
-        let key = PortKey {
-            clock_identity: v1::uuid_as_clock_identity(&msg.source_uuid),
-            port_number: msg.source_port_id,
-            // v1 subdomains are names, not numbers. Mapped only so the topic
-            // and the column line up with v2; `subdomain` carries the truth.
-            domain: v1::subdomain_as_domain(&msg.subdomain),
-            variant: Variant::V1,
-        };
-        let entry = self
-            .clocks
-            .entry(key)
-            .or_insert_with(|| ClockRecord::new(key, meta));
-        entry.last_seen = meta.at;
-        entry.source = meta.source.clone();
-        entry.subdomain = Some(msg.subdomain.clone());
-        *entry
-            .message_counts
-            .entry(msg.message_type.label())
-            .or_insert(0) += 1;
-        &self.clocks[&key]
-    }
-
-    /// Distinct grandmasters currently claimed, per domain+variant.
-    ///
-    /// More than one in the same domain means an unresolved BMCA election or a
-    /// split network — devices following different grandmasters are not on the
-    /// same time and cannot exchange audio.
-    /// The same, per NIC: two networks on one domain number are not a conflict.
-    pub fn grandmasters_by_segment(&self) -> HashMap<(String, u8, Variant), Vec<[u8; 8]>> {
-        let mut out: HashMap<(String, u8, Variant), Vec<[u8; 8]>> = HashMap::new();
-        for c in self.clocks.values() {
-            if let Some(gm) = c.grandmaster {
-                let list = out
-                    .entry((c.interface.clone(), c.domain, c.variant))
-                    .or_default();
-                if !list.contains(&gm) {
-                    list.push(gm);
-                }
-            }
-        }
-        out
-    }
-
-    pub fn grandmasters_by_domain(&self) -> HashMap<(u8, Variant), Vec<[u8; 8]>> {
-        let mut out: HashMap<(u8, Variant), Vec<[u8; 8]>> = HashMap::new();
-        for c in self.clocks.values() {
-            if let Some(gm) = c.grandmaster {
-                let list = out.entry((c.domain, c.variant)).or_default();
-                if !list.contains(&gm) {
-                    list.push(gm);
-                }
-            }
-        }
-        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::message::parse;
+    use crate::message::Variant;
 
-    const GM: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
-    const OTHER: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x00, 0x00, 0x01];
-
-    fn meta() -> Meta {
-        Meta {
-            source: "00:0A:92:01:56:A3".into(),
-            port: None,
-            interface: "enp5s0f0".into(),
-            at: Instant::now(),
-            wall: SystemTime::now(),
-        }
-    }
-
-    fn announce(clock: [u8; 8], gm: [u8; 8], steps: u16, domain: u8) -> PtpMessage {
-        let mut p = vec![0u8; 34];
-        p[0] = (1 << 4) | 0xB;
-        p[1] = 0x02;
-        p[4] = domain;
-        p[20..28].copy_from_slice(&clock);
-        p[28..30].copy_from_slice(&1u16.to_be_bytes());
-        p[33] = 0x00;
-        let mut body = vec![0u8; 30];
-        body[14] = 6; // clockClass
-        body[19..27].copy_from_slice(&gm);
-        body[27..29].copy_from_slice(&steps.to_be_bytes());
-        p.extend_from_slice(&body);
-        parse(&p, Variant::V2Ethernet).unwrap()
-    }
-
-    #[test]
-    fn announce_populates_the_grandmaster_record() {
-        let mut table = ClockTable::default();
-        let rec = table.record(&announce(GM, GM, 0, 0), &meta());
-        assert_eq!(rec.grandmaster, Some(GM));
-        assert_eq!(rec.grandmaster_class, Some(6));
-        // stepsRemoved 0: this port IS the grandmaster.
-        assert!(rec.is_grandmaster());
-    }
-
-    /// Two grandmasters in one domain is the diagnosis worth surfacing —
-    /// devices following different clocks cannot exchange audio.
-    #[test]
-    fn competing_grandmasters_in_one_domain_are_visible() {
-        let mut table = ClockTable::default();
-        table.record(&announce(GM, GM, 0, 0), &meta());
-        table.record(&announce(OTHER, OTHER, 0, 0), &meta());
-
-        let by_domain = table.grandmasters_by_domain();
-        // The helper sets transportSpecific = 1, so parse() promotes these to
-        // gPTP — the variant is part of the key, which is what keeps a gPTP
-        // clock and an L2 PTPv2 clock in domain 0 from being merged.
-        let gms = &by_domain[&(0, Variant::Gptp)];
-        assert_eq!(
-            gms.len(),
-            2,
-            "both grandmasters must be reported, not merged"
-        );
-    }
-
-    /// The same clock in two domains is two records, not one overwritten.
-    #[test]
-    fn domains_are_tracked_separately() {
-        let mut table = ClockTable::default();
-        table.record(&announce(GM, GM, 0, 0), &meta());
-        table.record(&announce(GM, GM, 0, 127), &meta());
-        assert_eq!(table.clocks.len(), 2);
-    }
-
-    #[test]
-    fn message_counts_accumulate_per_type() {
-        let mut table = ClockTable::default();
-        table.record(&announce(GM, GM, 0, 0), &meta());
-        let rec = table.record(&announce(GM, GM, 0, 0), &meta());
-        assert_eq!(rec.message_counts["Announce"], 2);
-    }
-
-    /// A live PTPv1 device must produce a row, not just a counter tick.
-    ///
-    /// This is the bug the PTP tab exposed: v1 messages were classified,
-    /// counted, and then dropped on the floor, so `44.44.44.154` — the busiest
-    /// PTP talker on the bench — was invisible while the agent reported itself
-    /// healthy. Counting traffic you do not record is worse than not seeing it.
-    #[test]
-    fn ptpv1_devices_become_rows() {
-        let mut table = ClockTable::default();
-        let mut p = vec![0u8; 44];
-        p[0..2].copy_from_slice(&1u16.to_be_bytes());
-        p[4..9].copy_from_slice(b"_DFLT");
-        p[20] = 1; // event
-        p[22..28].copy_from_slice(&[0x00, 0x0A, 0x92, 0x02, 0x77, 0x5B]);
-        p[28..30].copy_from_slice(&1u16.to_be_bytes());
-        p[32] = 0; // control = Sync
-        let msg = v1::parse(&p).unwrap();
-
-        let rec = table.record_v1(&msg, &meta());
-        assert_eq!(rec.variant, Variant::V1);
-        assert_eq!(rec.subdomain.as_deref(), Some("_DFLT"));
-        // Widened onto the v2 identity convention so one physical box running
-        // both stacks is one device, not two unrelated identifiers.
-        assert_eq!(
-            crate::message::format_clock_id(&rec.key.clock_identity),
-            "00:0A:92:FF:FE:02:77:5B"
-        );
-        assert_eq!(rec.message_summary(), "Sync ×1");
-        assert_eq!(table.clocks.len(), 1);
-    }
-
-    /// A row whose port only ever sends Pdelay_Req has no Announce data, so
-    /// every quality column is blank. The message mix is what keeps that row
-    /// informative instead of looking like a parser failure.
-    #[test]
-    fn message_summary_orders_by_frequency() {
-        let mut table = ClockTable::default();
-        for _ in 0..3 {
-            table.record(&announce(GM, GM, 0, 0), &meta());
-        }
-        let rec = &table.clocks[&PortKey::of(&announce(GM, GM, 0, 0))];
-        assert_eq!(rec.message_summary(), "Announce ×3");
-        assert_eq!(
-            rec.message_types(),
-            vec!["Announce".to_string()],
-            "the set, not the count"
-        );
-    }
-
-    /// v1 and v2 arriving on the same socket must be told apart by content.
+    /// A pass with no packets still gives the pulse.
     #[test]
     fn a_pass_with_no_packets_still_pulses() {
-        // No transport at all: nothing can arrive, and the pulse must still
-        // come, once per pass, or a heartbeat hung off it dies with the traffic.
+        // No transport: nothing can come. The pulse must still come, one time for each pass. If not, a heartbeat that
+        // hangs off it stops with the traffic.
         let transports = Transports {
             udp: vec![],
             l2: None,
@@ -578,6 +259,7 @@ mod tests {
         assert_eq!((pulses, observations), (3, 0));
     }
 
+    /// v1 and v2 that come on the same socket must be told apart by their content.
     #[test]
     fn classify_routes_v1_and_v2_from_the_same_transport() {
         let mut tracker = FlowTracker::default();

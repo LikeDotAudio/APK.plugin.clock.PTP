@@ -1,28 +1,28 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! Offset from master, clock drift, and the delays a passive listener can
-//! actually measure.
+//! The offset from the master, the clock drift, and the delays that a passive listener can measure.
+//!
+//! Why a separate file: the offset reading is one of the three diagnostics. diagnostics.rs holds an `OffsetWatch`.
+//! report.rs and bin/ptp-monitor.rs show its numbers.
 
 use crate::flow::PortKey;
 use crate::message::{FLAG_PTP_TIMESCALE, MessageType, PtpMessage, Timestamp, Variant};
 use std::collections::HashMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Nanoseconds in a second, as the integer the timestamp arithmetic uses.
+/// The number of nanoseconds in one second, as the integer that the time stamp arithmetic uses.
 const NANOS_PER_SECOND: i128 = 1_000_000_000;
 
-/// How long an unmatched half-exchange is held before it is forgotten.
+/// The time for which the watch keeps half of an exchange that has no partner.
 ///
-/// The same reasoning as `FlowTracker`'s: sequence IDs wrap, and a Sync whose
-/// Follow_Up was lost would otherwise be completed by a wrapped sequence
-/// 65536 messages later and produce one enormous fictional offset.
+/// Why: the same reason as in `FlowTracker`. Sequence IDs wrap. Without the limit, a wrapped sequence 65536 messages
+/// later can complete a Sync whose Follow_Up was lost, and give one very large false offset.
 const PAIRING_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Cap on unmatched halves held at once, so a flood cannot grow the map without
-/// bound between sweeps.
+/// The maximum number of open halves at one time. Why: a flood must not grow the map with no limit between sweeps.
 const PAIRING_CAPACITY: usize = 4096;
 
-/// A Sync waiting for the Follow_Up that carries its real departure time.
+/// A Sync that waits for the Follow_Up that carries its true departure time.
 struct PendingSync {
     arrived_at: SystemTime,
     seen_at: Instant,
@@ -30,43 +30,40 @@ struct PendingSync {
     ptp_timescale: bool,
 }
 
-/// A Pdelay_Resp waiting for the Follow_Up that carries `t3`.
+/// A Pdelay_Resp that waits for the Follow_Up that carries `t3`.
 struct PendingPeer {
     request_received: Timestamp,
     seen_at: Instant,
 }
 
-/// Offset samples for one master port, as observed here.
+/// The offset samples of one master port, as this host sees them.
 ///
-/// WHAT THE ABSOLUTE NUMBER CONTAINS
+/// Why: the report and the monitor show the offset, its spread and the drift of each master.
 ///
-/// A passive listener never sees `t2` — the slave's receipt stamp — so it
-/// cannot compute the `offsetFromMaster` a slave computes. What it can compute
-/// is the gap between the master's own departure stamp and this host's clock
-/// at the moment the packet landed:
+/// WHAT THE ABSOLUTE VALUE CONTAINS
+///
+/// A passive listener never sees `t2` (the time stamp of the slave at receipt). Thus it cannot calculate the
+/// `offsetFromMaster` that a slave calculates. It can calculate the difference between the master's own departure
+/// time stamp and this host's clock at the arrival of the packet:
 ///
 /// ```text
 ///   apparent offset = (arrival on this host, in TAI)
 ///                   - (t1 + every correctionField on the way)
 /// ```
 ///
-/// which is the sum of three things: this host's own clock error against the
-/// grandmaster, the one-way network delay to this capture point, and the
-/// latency of our own capture stack. So the absolute figure is a bound, not a
-/// measurement, and it is named `apparent` everywhere for that reason.
+/// This is the sum of three values: this host's own clock error against the grandmaster, the one-way network delay
+/// to this capture point, and the latency of our own capture stack. Thus the absolute value is a limit, not a
+/// measurement. For this reason, its name is `apparent` everywhere.
 ///
-/// WHY IT IS WORTH KEEPING ANYWAY
+/// WHY THE VALUE IS STILL USEFUL
 ///
-/// Two of those three terms are constant over a capture. The variation is
-/// therefore the grandmaster's stability as this point on the network
-/// experiences it, and the slope is the frequency error between this host and
-/// that grandmaster in nanoseconds per second — the number that goes wrong
-/// first when a master falls out of lock, hours before anything is audible.
+/// Two of the three values are constant during a capture. Thus the variation is the grandmaster's stability at this
+/// point on the network. The slope is the frequency error between this host and that grandmaster, in nanoseconds per
+/// second. That value goes wrong first when a master falls out of lock, hours before a listener can hear a problem.
 ///
-/// Samples are accumulated against `base_nanos` rather than as absolute epoch
-/// nanoseconds. An absolute PTP timestamp is around 1.8e18 ns; `f64` carries
-/// 53 bits, so accumulating those directly throws away the nanoseconds the
-/// whole measurement is about.
+/// The record adds the samples relative to `base_nanos`, not as absolute nanoseconds since the epoch. An absolute
+/// PTP time stamp is approx. 1.8e18 ns, and an `f64` has 53 bits. Thus a sum of the absolute values loses the
+/// nanoseconds that the measurement is about.
 #[derive(Debug, Clone)]
 pub struct MasterOffset {
     pub samples: u64,
@@ -76,24 +73,23 @@ pub struct MasterOffset {
     relative_lowest: f64,
     relative_highest: f64,
     latest_relative: f64,
-    /// Least-squares accumulators, seconds against relative nanoseconds.
+    /// The least-squares sums: seconds against relative nanoseconds.
     elapsed_total: f64,
     elapsed_squared_total: f64,
     relative_total: f64,
     product_total: f64,
     first_at: Instant,
     pub last_at: Instant,
-    /// True once an Announce in this domain has supplied `currentUtcOffset`.
-    /// Without it the arrival stamp is UTC and `t1` is TAI, and the two differ
-    /// by the leap-second count — 37 seconds of pure fiction in the answer.
+    /// True after an Announce in this domain gave `currentUtcOffset`. Without it, the arrival time stamp is UTC and
+    /// `t1` is TAI. The two are different by the leap-second count, which puts 37 false seconds in the answer.
     pub utc_offset_applied: bool,
-    /// True when the master flags its timestamps as being on the PTP
-    /// timescale. When it is false the epoch is arbitrary, the absolute figure
-    /// means nothing at all, and only the variation and the drift survive.
+    /// True when the master marks its time stamps as on the PTP timescale. When false, the epoch is arbitrary and the
+    /// absolute value means nothing. Only the variation and the drift are then correct.
     pub ptp_timescale: bool,
 }
 
 impl MasterOffset {
+    /// Makes an empty record with `nanos` as its base. Why: `OffsetWatch` makes one for each new master port.
     fn new(nanos: i128, at: Instant, utc_offset_applied: bool, ptp_timescale: bool) -> Self {
         Self {
             samples: 0,
@@ -114,6 +110,8 @@ impl MasterOffset {
         }
     }
 
+    /// Adds one offset sample at `at`: the mean, the spread, the range and the slope sums.
+    /// Why: `OffsetWatch::sample_with` calls it for each paired Sync.
     fn push(&mut self, nanos: i128, at: Instant) {
         let relative = (nanos - self.base_nanos) as f64;
         self.samples += 1;
@@ -132,34 +130,34 @@ impl MasterOffset {
         self.last_at = at;
     }
 
-    /// Most recent apparent offset, in nanoseconds.
+    /// Gives the last apparent offset, in nanoseconds. Why: the report shows it.
     pub fn latest_nanos(&self) -> i128 {
         self.base_nanos + self.latest_relative as i128
     }
 
-    /// Mean apparent offset over the capture, in nanoseconds.
+    /// Gives the mean apparent offset during the capture, in nanoseconds. Why: the report and the monitor show it.
     pub fn mean_nanos(&self) -> i128 {
         self.base_nanos + self.running_mean as i128
     }
 
-    /// Spread of the apparent offset — the part of it that is not constant,
-    /// and therefore the part that is about the clock rather than about the
-    /// path. Standard deviation, in nanoseconds.
+    /// Gives the spread of the apparent offset, as a standard deviation in nanoseconds.
+    ///
+    /// Why: the spread is the part that is not constant. Thus it tells about the clock, not about the path.
     pub fn spread_nanos(&self) -> Option<f64> {
         (self.samples > 1).then(|| (self.squared_deviations / (self.samples - 1) as f64).sqrt())
     }
 
-    /// Worst-to-best excursion of the apparent offset, in nanoseconds.
+    /// Gives the range of the apparent offset, from the worst to the best sample, in nanoseconds.
+    /// Why: the report shows it.
     pub fn peak_to_peak_nanos(&self) -> Option<f64> {
         (self.samples > 1).then_some(self.relative_highest - self.relative_lowest)
     }
 
-    /// Frequency error against this master, in nanoseconds per second.
+    /// Gives the frequency error against this master, in nanoseconds per second.
     ///
-    /// The least-squares slope of apparent offset against time. Two samples a
-    /// millisecond apart give a slope that is all noise, so this refuses to
-    /// answer until the samples span a window long enough for the fit to mean
-    /// something.
+    /// Why: a master that falls out of lock drifts first. This is the least-squares slope of the apparent offset
+    /// against the time. Two samples 1 ms apart give a slope that is only noise. Thus the function gives no answer
+    /// until there are 8 samples over at least 1 s.
     pub fn drift_per_second(&self) -> Option<f64> {
         if self.samples < 8 {
             return None;
@@ -178,7 +176,7 @@ impl MasterOffset {
         })
     }
 
-    /// Seconds of wall time the samples span.
+    /// Gives the wall time that the samples cover, in seconds. Why: the monitor shows the window of the drift.
     pub fn observed_seconds(&self) -> f64 {
         self.last_at
             .saturating_duration_since(self.first_at)
@@ -186,18 +184,15 @@ impl MasterOffset {
     }
 }
 
-/// The delays a passive listener CAN measure, per port.
+/// The delays that a passive listener CAN measure, for each port.
 ///
-/// Not `meanPathDelay`: that needs `t2` and `t3`, which only the two endpoints
-/// hold. What is on the wire and is genuinely a delay is:
+/// Why: the report and the monitor show the delay of the path. This is not `meanPathDelay`: that needs `t2` and `t3`,
+/// which only the two end points have. On the wire, these two values are true delays:
 ///
-/// * `correction` — the accumulated `correctionField`, which every transparent
-///   clock between the grandmaster and here adds its own residence time to.
-///   This IS the switch fabric's contribution to the path, stated by the
-///   fabric itself.
-/// * `turnaround` — `t3 - t2` from a peer-delay responder, both stamps carried
-///   in its own two messages and both on its own clock, so the subtraction is
-///   valid without knowing anything about anyone else's time.
+/// * `correction`: the sum of `correctionField`. Each transparent clock between the grandmaster and this point adds
+///   its own residence time to it. This IS the part of the path in the switches, as the switches give it.
+/// * `turnaround`: `t3 - t2` from a peer-delay responder. The two time stamps are in its own two messages and on its
+///   own clock. Thus the subtraction is correct without knowledge of the time of other clocks.
 #[derive(Debug, Clone, Default)]
 pub struct PathDelay {
     pub correction_samples: u64,
@@ -209,20 +204,22 @@ pub struct PathDelay {
 }
 
 impl PathDelay {
-    /// Mean accumulated transparent-clock residence, in nanoseconds.
+    /// Gives the mean transparent-clock residence time, in nanoseconds. Why: the report shows it.
     pub fn mean_correction(&self) -> Option<f64> {
         (self.correction_samples > 0)
             .then(|| self.correction_total / self.correction_samples as f64)
     }
 
-    /// Mean peer-delay responder turnaround, in nanoseconds.
+    /// Gives the mean turnaround of a peer-delay responder, in nanoseconds. Why: the report and the monitor show it.
     pub fn mean_turnaround(&self) -> Option<f64> {
         (self.turnaround_samples > 0)
             .then(|| self.turnaround_total / self.turnaround_samples as f64)
     }
 }
 
-/// Offset and delay measurement across every master on the wire.
+/// The offset and delay measurement of each master on the wire.
+///
+/// Why: `Diagnostics` holds one, and feeds it each message with the wall-clock time of its arrival.
 #[derive(Default)]
 pub struct OffsetWatch {
     pub masters: HashMap<PortKey, MasterOffset>,
@@ -233,7 +230,7 @@ pub struct OffsetWatch {
 }
 
 impl OffsetWatch {
-    /// Feed one message, with the wall clock it landed on this host at.
+    /// Feeds one message, with the wall-clock time at which it came to this host. Why: `Diagnostics::observe`.
     pub fn observe(&mut self, message: &PtpMessage, arrived_at: SystemTime, at: Instant) {
         let key = PortKey::of(message);
         match message.message_type {
@@ -268,12 +265,9 @@ impl OffsetWatch {
                 let Some(timestamp) = live_timestamp(message) else {
                     return;
                 };
-                // The Sync is the packet that crossed the network; the
-                // Follow_Up only carries the number. Pairing the Follow_Up's
-                // t1 with the Follow_Up's OWN arrival would fold the gap
-                // between the two packets into the offset, which is a
-                // property of the master's transmit path and not of the
-                // clock.
+                // The Sync is the packet that crossed the network. The Follow_Up only carries the value. If the watch
+                // paired the t1 of the Follow_Up with the Follow_Up's OWN arrival, the gap between the two packets
+                // would go into the offset. That gap is a property of the master's transmit path, not of the clock.
                 let correction = pending.correction_nanos + message.correction_ns;
                 let ptp_timescale = pending.ptp_timescale;
                 self.sample_with(
@@ -309,9 +303,8 @@ impl OffsetWatch {
                     return;
                 };
                 let turnaround = as_nanos(&response_origin) - as_nanos(&pending.request_received);
-                // Both stamps are the responder's own, so a negative result is
-                // not a clock disagreement — it is a malformed pair, and
-                // averaging it in would quietly lower every number here.
+                // The two time stamps are the responder's own. Thus a negative result is not a clock disagreement: it
+                // is a bad pair. If the watch added it to the mean, each value here would become smaller.
                 if turnaround >= 0 {
                     let delay = self.delays.entry(key).or_default();
                     delay.turnaround_samples += 1;
@@ -323,16 +316,17 @@ impl OffsetWatch {
         }
     }
 
-    /// The offset record for one master port, if any Sync has been paired.
+    /// Gives the offset record of one master port, if the watch paired a Sync. Why: the report and the monitor.
     pub fn master(&self, key: &PortKey) -> Option<&MasterOffset> {
         self.masters.get(key)
     }
 
+    /// Gives the delay record of one port, if any. Why: the report and the monitor.
     pub fn delay(&self, key: &PortKey) -> Option<&PathDelay> {
         self.delays.get(key)
     }
 
-    /// Forget ports that are gone, so the memory follows the clock table.
+    /// Removes the ports that are gone. Why: the memory must follow the clock table.
     pub fn retain_ports(&mut self, keep: impl Fn(&PortKey) -> bool) {
         self.masters.retain(|key, _| keep(key));
         self.delays.retain(|key, _| keep(key));
@@ -340,6 +334,7 @@ impl OffsetWatch {
         self.pending_peer.retain(|(key, _), _| keep(key));
     }
 
+    /// Adds the `correctionField` of a Sync or Follow_Up to the port's delay record. Why: see `PathDelay`.
     fn note_correction(&mut self, key: PortKey, correction: f64) {
         let delay = self.delays.entry(key).or_default();
         delay.correction_samples += 1;
@@ -347,6 +342,7 @@ impl OffsetWatch {
         delay.correction_peak = delay.correction_peak.max(correction.abs());
     }
 
+    /// Keeps a two-step Sync until its Follow_Up comes. Why: the Follow_Up carries `t1`; the Sync gives the arrival.
     fn remember_sync(
         &mut self,
         key: PortKey,
@@ -366,6 +362,7 @@ impl OffsetWatch {
         );
     }
 
+    /// Takes one offset sample from a message's own time stamp (a one-step Sync). Why: `observe` uses it.
     fn sample(
         &mut self,
         key: PortKey,
@@ -388,6 +385,8 @@ impl OffsetWatch {
         );
     }
 
+    /// Takes one offset sample: the arrival in TAI, minus `t1`, minus the correction. Why: the one-step and the
+    /// two-step paths both end here.
     #[allow(clippy::too_many_arguments)]
     fn sample_with(
         &mut self,
@@ -417,6 +416,7 @@ impl OffsetWatch {
         record.push(offset, at);
     }
 
+    /// Removes old open Syncs, but only when the map is full. Why: see `PAIRING_CAPACITY`.
     fn sweep_sync(&mut self, now: Instant) {
         if self.pending_sync.len() < PAIRING_CAPACITY {
             return;
@@ -425,6 +425,7 @@ impl OffsetWatch {
             .retain(|_, pending| now.saturating_duration_since(pending.seen_at) < PAIRING_TIMEOUT);
     }
 
+    /// Removes old open Pdelay_Resp messages, but only when the map is full. Why: see `PAIRING_CAPACITY`.
     fn sweep_peer(&mut self, now: Instant) {
         if self.pending_peer.len() < PAIRING_CAPACITY {
             return;
@@ -434,13 +435,15 @@ impl OffsetWatch {
     }
 }
 
-/// A timestamp that is actually populated. A one-step transmitter that cannot
-/// stamp on the wire sends zeroes, and treating that as an epoch time makes the
-/// offset the age of the universe.
+/// Gives the time stamp of a message, if it is set (not zero).
+///
+/// Why: a one-step transmitter that cannot stamp on the wire sends zeros. If the watch used that as an epoch time,
+/// the offset would be the age of the universe.
 fn live_timestamp(message: &PtpMessage) -> Option<Timestamp> {
     message.timestamp.filter(|timestamp| !timestamp.is_zero())
 }
 
+/// Gives a PTP time stamp as nanoseconds. Why: the offset and the turnaround subtract time stamps.
 fn as_nanos(timestamp: &Timestamp) -> i128 {
     timestamp.seconds as i128 * NANOS_PER_SECOND + i128::from(timestamp.nanos)
 }
@@ -452,6 +455,7 @@ mod tests {
 
     const GM: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
 
+    /// Makes a v2 message of type `message_type` with the given flags, time stamp and correction.
     fn message(
         message_type: u8,
         sequence: u16,
@@ -462,7 +466,7 @@ mod tests {
         let mut payload = vec![0u8; 34];
         payload[0] = message_type;
         payload[1] = 0x02;
-        // twoStep in octet 0 of flagField, ptpTimescale in octet 1.
+        // twoStep is in octet 0 of flagField, ptpTimescale is in octet 1.
         payload[6] = if two_step { 0x02 } else { 0x00 };
         payload[7] = 0x08;
         payload[8..16].copy_from_slice(&(correction_nanos << 16).to_be_bytes());
@@ -481,6 +485,7 @@ mod tests {
         parse(&payload, Variant::V2Udp).unwrap()
     }
 
+    /// Makes an Announce from GM with `currentUtcOffset` = `utc_offset`.
     fn announce(utc_offset: i16) -> PtpMessage {
         let mut payload = vec![0u8; 34];
         payload[0] = 0xB;
@@ -495,20 +500,19 @@ mod tests {
         parse(&payload, Variant::V2Udp).unwrap()
     }
 
+    /// Gives a wall-clock time `seconds` and `nanos` after the Unix epoch.
     fn wall(seconds: u64, nanos: u32) -> SystemTime {
         UNIX_EPOCH + Duration::new(seconds, nanos)
     }
 
-    /// A one-step Sync is measurable the moment it lands: the departure stamp
-    /// is in the packet.
+    /// The watch can measure a one-step Sync at its arrival: the departure time stamp is in the packet.
     #[test]
     fn a_one_step_sync_yields_an_offset_immediately() {
         let mut watch = OffsetWatch::default();
         let at = Instant::now();
         watch.observe(&announce(37), wall(1_000_000_000, 0), at);
-        // Departure at TAI 1_000_000_037.0, arrival at UTC 1_000_000_000 plus
-        // 250us. With currentUtcOffset 37 applied the two meet, and the
-        // remainder is the 250us this host is behind plus the path.
+        // Departure at TAI 1_000_000_037.0, arrival at UTC 1_000_000_000 plus 250 us. With currentUtcOffset 37 applied,
+        // the two agree. The remainder is the 250 us by which this host is late, plus the path.
         watch.observe(
             &message(0x0, 1, false, Some((1_000_000_037, 0)), 0),
             wall(1_000_000_000, 250_000),
@@ -520,8 +524,8 @@ mod tests {
         assert_eq!(record.latest_nanos(), 250_000);
     }
 
-    /// Without an Announce there is no `currentUtcOffset`, and the 37-second
-    /// TAI-UTC gap lands in the answer. The record has to say which it is.
+    /// Without an Announce, there is no `currentUtcOffset`, and the 37 s TAI-UTC difference goes into the answer. The
+    /// record must tell which is true.
     #[test]
     fn an_unapplied_utc_offset_is_declared_not_hidden() {
         let mut watch = OffsetWatch::default();
@@ -535,9 +539,8 @@ mod tests {
         assert_eq!(record.latest_nanos(), 250_000 - 37 * 1_000_000_000);
     }
 
-    /// A two-step Sync is measured against the SYNC's arrival and the
-    /// FOLLOW_UP's timestamp. Using the Follow_Up's own arrival would fold the
-    /// master's transmit gap into the offset.
+    /// The watch measures a two-step Sync against the SYNC's arrival and the FOLLOW_UP's time stamp. If it used the
+    /// Follow_Up's own arrival, the master's transmit gap would go into the offset.
     #[test]
     fn a_two_step_pair_uses_the_syncs_arrival_and_the_follow_ups_stamp() {
         let mut watch = OffsetWatch::default();
@@ -551,7 +554,7 @@ mod tests {
         assert!(watch.masters.is_empty(), "a Sync alone is not yet a sample");
         watch.observe(
             &message(0x8, 9, true, Some((1_000_000_037, 0)), 0),
-            // Forty milliseconds later, and it must not appear in the answer.
+            // 40 ms later. This time must not show in the answer.
             wall(1_000_000_000, 40_250_000),
             at,
         );
@@ -559,9 +562,8 @@ mod tests {
         assert_eq!(record.latest_nanos(), 250_000);
     }
 
-    /// The correctionField is the switch fabric's own statement of how long it
-    /// held the packet. Leaving it out reports the fabric's latency as clock
-    /// error.
+    /// The correctionField is the switches' own statement of how long they held the packet. Without it, the watch
+    /// shows the latency of the switches as clock error.
     #[test]
     fn the_correction_field_is_subtracted_from_the_offset() {
         let mut watch = OffsetWatch::default();
@@ -582,14 +584,13 @@ mod tests {
         assert_eq!(delay.mean_correction(), Some(50_000.0));
     }
 
-    /// A master running fast against this host produces a straight line, and
-    /// the slope of it is the frequency error in ns/s.
+    /// A master that runs fast against this host gives a straight line. Its slope is the frequency error in ns/s.
     #[test]
     fn a_linear_walk_is_reported_as_drift() {
         let mut watch = OffsetWatch::default();
         let start = Instant::now();
         watch.observe(&announce(37), wall(1_000_000_000, 0), start);
-        // Ten Syncs a second apart, each 1us further behind than the last.
+        // Ten Syncs 1 s apart, each 1 us later than the last.
         for step in 0..20u64 {
             watch.observe(
                 &message(0x0, step as u16, false, Some((1_000_000_037 + step, 0)), 0),
@@ -603,7 +604,7 @@ mod tests {
         assert!(record.spread_nanos().unwrap() > 0.0);
     }
 
-    /// Too few samples over too short a window is noise, not a drift rate.
+    /// Too few samples over too short a window are noise, not a drift rate.
     #[test]
     fn drift_refuses_to_answer_from_a_handful_of_samples() {
         let mut watch = OffsetWatch::default();
@@ -621,8 +622,8 @@ mod tests {
         );
     }
 
-    /// The peer-delay responder's two stamps are both its own, so the
-    /// subtraction is valid with no shared time at all.
+    /// The two time stamps of the peer-delay responder are its own. Thus the subtraction is correct with no shared
+    /// time.
     #[test]
     fn peer_delay_turnaround_comes_from_the_responders_own_two_stamps() {
         let mut watch = OffsetWatch::default();
@@ -642,8 +643,8 @@ mod tests {
         assert_eq!(delay.mean_turnaround(), Some(5_000.0));
     }
 
-    /// A one-step transmitter that cannot stamp on the wire sends zeroes.
-    /// Read as an epoch time that is 1970, and the offset becomes decades.
+    /// A one-step transmitter that cannot stamp on the wire sends zeros. As an epoch time, that is 1970, and the
+    /// offset becomes decades.
     #[test]
     fn a_zero_timestamp_is_not_a_measurement() {
         let mut watch = OffsetWatch::default();
@@ -655,8 +656,7 @@ mod tests {
         assert!(watch.masters.is_empty());
     }
 
-    /// An orphan Follow_Up — capture started mid-stream — must not pair with
-    /// nothing and must not panic.
+    /// A Follow_Up with no Sync (the capture started during a stream) must not make a sample, and must not panic.
     #[test]
     fn an_orphan_follow_up_produces_no_sample() {
         let mut watch = OffsetWatch::default();

@@ -1,9 +1,12 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! Capture for all three PTP transports at once.
+//! The capture of all three PTP transports at the same time.
 //!
-//! Running PTPv1, PTPv2 and gPTP on one NIC means listening two different ways
-//! simultaneously, because they do not share a transport:
+//! Why a separate file: the sockets are one job, apart from the parsers (v1.rs, message.rs) and the capture loop
+//! (monitor.rs). monitor.rs opens a `UdpCapture` for each port and one `L2Capture`.
+//!
+//! PTPv1, PTPv2 and gPTP on one NIC need two different listeners at the same time, because they do not use the same
+//! transport:
 //!
 //! | Variant | Transport | Address | Privilege |
 //! |---|---|---|---|
@@ -12,78 +15,77 @@
 //! | PTPv2 | Ethernet | `01:1B:19:00:00:00`, EtherType 0x88F7 | `CAP_NET_RAW` |
 //! | gPTP | Ethernet | `01:80:C2:00:00:0E`, EtherType 0x88F7 | `CAP_NET_RAW` |
 //!
-//! PTPv1 and PTPv2 share the group *and* the ports, so one socket receives
-//! both and the version byte sorts them out. That sharing is precisely how a
-//! v1 device goes unnoticed on a network everyone believes is v2-only.
+//! PTPv1 and PTPv2 use the same group *and* the same ports. Thus one socket receives both, and the version byte
+//! sorts them. Because of this, a v1 device can stay unseen on a network that everyone thinks is v2 only.
 //!
-//! Event messages (Sync, Delay_Req, Pdelay_*) use port 319 and general
-//! messages (Follow_Up, Delay_Resp, Announce) use port 320 — so a Sync and its
-//! own Follow_Up arrive on *different sockets*. Both are polled here and merged
-//! into one stream, which is what makes the pairing in [`crate::flow`] possible.
+//! Event messages (Sync, Delay_Req, Pdelay_*) use port 319. General messages (Follow_Up, Delay_Resp, Announce) use
+//! port 320. Thus a Sync and its own Follow_Up come on *different sockets*. The capture loop polls both and merges
+//! them into one stream. That makes the pairing in [`crate::flow`] possible.
 //!
 //! # Privileges
 //!
-//! Ports 319 and 320 are below 1024, and raw Ethernet capture needs
-//! `CAP_NET_RAW`. Grant both:
+//! Ports 319 and 320 are below 1024, and raw Ethernet capture needs `CAP_NET_RAW`. Give both:
 //!
 //! ```text
 //! sudo setcap cap_net_raw,cap_net_bind_service+eip <binary>
 //! ```
 //!
-//! Each transport is opened independently and a failure on one is reported
-//! rather than fatal: seeing only gPTP because the UDP bind was refused is a
-//! useful, honest partial result — as long as it says so.
+//! Each transport opens independently. A failure on one transport is reported, and it does not stop the capture.
+//! When the UDP bind is refused, gPTP alone is a useful and correct partial result, if the report tells so.
 
 use crate::message::Variant;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 
-/// PTP event messages (hardware-timestamped).
+/// The UDP port of the PTP event messages (with hardware time stamps).
 pub const PORT_EVENT: u16 = 319;
-/// PTP general messages.
+/// The UDP port of the PTP general messages.
 pub const PORT_GENERAL: u16 = 320;
 
-/// The primary PTP multicast group, shared by v1 and v2.
+/// The primary PTP multicast group, for v1 and v2.
 pub const PTP_PRIMARY_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 1, 129);
-/// Peer-delay messages over UDP (§ Annex D) use a link-local group.
+/// The link-local group of the peer-delay messages over UDP (§ Annex D).
 pub const PTP_PDELAY_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 107);
 
-/// PTPv1 alternate subdomain groups.
+/// The PTPv1 groups of the other subdomains.
 ///
-/// PTPv2 puts the domain number in the payload, so every domain shares
-/// `224.0.1.129`. **PTPv1 does not** — its `_ALT1`/`_ALT2`/`_ALT3` subdomains
-/// are carried on separate multicast addresses. A listener joined only to the
-/// primary group sees the `_DFLT` subdomain and is structurally blind to the
-/// rest: not "no v1 traffic", but "no v1 traffic we subscribed to", which looks
-/// identical from the outside.
+/// Why: PTPv2 puts the domain number in the payload, so each domain uses `224.0.1.129`. **PTPv1 does not.** Its
+/// `_ALT1`/`_ALT2`/`_ALT3` subdomains use separate multicast addresses. A listener that joins only the primary group
+/// sees the `_DFLT` subdomain and cannot see the others. From the outside, "no v1 traffic" and "no v1 traffic that we
+/// joined" look the same.
 pub const PTP_V1_ALT_GROUPS: [Ipv4Addr; 3] = [
     Ipv4Addr::new(224, 0, 1, 130),
     Ipv4Addr::new(224, 0, 1, 131),
     Ipv4Addr::new(224, 0, 1, 132),
 ];
 
-/// EtherType for PTP over Ethernet (both plain 1588 and 802.1AS).
+/// The EtherType of PTP over Ethernet (plain 1588 and 802.1AS).
 pub const ETHERTYPE_PTP: u16 = 0x88F7;
-/// Destination MAC for non-peer-delay PTPv2 over Ethernet.
+/// The destination MAC of PTPv2 over Ethernet, other than peer delay.
 pub const MAC_PTP_PRIMARY: [u8; 6] = [0x01, 0x1B, 0x19, 0x00, 0x00, 0x00];
-/// Destination MAC for 802.1AS (gPTP) and peer-delay messages.
+/// The destination MAC of 802.1AS (gPTP) and of the peer-delay messages.
 pub const MAC_PTP_PEER_DELAY: [u8; 6] = [0x01, 0x80, 0xC2, 0x00, 0x00, 0x0E];
 
-/// One captured PTP payload plus where it came from.
+/// One captured PTP payload and its origin.
+///
+/// Why: the capture loop needs the payload, the transport and the NIC of each message for the parser and the table.
 pub struct Captured {
-    /// PTP payload only — Ethernet/UDP headers already stripped.
+    /// Only the PTP payload. The Ethernet and UDP headers are removed.
     pub payload: Vec<u8>,
-    /// Best guess at the variant from the transport alone. The parser refines
-    /// it (a Layer 2 frame with `transportSpecific` = 1 becomes gPTP).
+    /// The variant as the transport tells it. The parser makes it more exact (a Layer 2 frame with
+    /// `transportSpecific` = 1 becomes gPTP).
     pub variant: Variant,
-    /// Source address, formatted for display: an IP for UDP, a MAC for L2.
+    /// The source address, as text for the display: an IP for UDP, a MAC for L2.
     pub source: String,
-    /// Which UDP port, or `None` for Layer 2.
+    /// The UDP port, or `None` for Layer 2.
     pub port: Option<u16>,
+    /// The NIC that received the message (from IP_PKTINFO or `sll_ifindex`), or "udp" when it is not known.
     pub interface: String,
 }
 
-/// Explain a capture failure in terms of the fix.
+/// Gives the text of a capture failure, with the fix.
+///
+/// Why: a permission error is the usual failure. The user must see the `setcap` command, not only "EPERM".
 pub fn explain_error(e: &io::Error) -> String {
     match e.raw_os_error() {
         Some(libc::EPERM) | Some(libc::EACCES) => concat!(
@@ -96,7 +98,10 @@ pub fn explain_error(e: &io::Error) -> String {
     }
 }
 
-/// Interfaces we can listen on, excluding loopback and virtual bridges.
+/// Lists the NICs on which the capture can listen: name, index, MAC and IPv4. Loopback, `br-*` and `docker*` are
+/// not in the list.
+///
+/// Why: the UDP sockets join the groups on each NIC, and the L2 socket joins the multicast MACs on each NIC.
 #[cfg(target_os = "linux")]
 pub fn list_interfaces() -> io::Result<Vec<(String, u32, [u8; 6], Ipv4Addr)>> {
     let mut out = Vec::new();
@@ -135,8 +140,9 @@ pub fn list_interfaces() -> io::Result<Vec<(String, u32, [u8; 6], Ipv4Addr)>> {
     Ok(out)
 }
 
-/// Interfaces with an IPv4 address (Windows, macOS): name, index, no MAC (raw capture is
-/// Linux-only, and the MAC is only used to join the PTP multicast MACs there).
+/// Lists the NICs that have an IPv4 address (Windows, macOS): name, index and no MAC.
+///
+/// Why: as on Linux. Raw capture is Linux only, and only the raw capture uses the MAC.
 #[cfg(not(target_os = "linux"))]
 pub fn list_interfaces() -> io::Result<Vec<(String, u32, [u8; 6], Ipv4Addr)>> {
     let mut out: Vec<(String, u32, [u8; 6], Ipv4Addr)> = if_addrs::get_if_addrs()?
@@ -152,7 +158,7 @@ pub fn list_interfaces() -> io::Result<Vec<(String, u32, [u8; 6], Ipv4Addr)>> {
     Ok(out)
 }
 
-/// The IPv4 address bound to an interface, via `SIOCGIFADDR`.
+/// Gives the IPv4 address of a NIC, with `SIOCGIFADDR`. Why: the UDP sockets join the groups on this address.
 #[cfg(target_os = "linux")]
 fn local_ipv4(name: &str) -> Option<Ipv4Addr> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
@@ -174,31 +180,34 @@ fn local_ipv4(name: &str) -> Option<Ipv4Addr> {
     addr
 }
 
-/// A UDP socket bound to one PTP port, joined to the PTP groups.
+/// A UDP socket bound to one PTP port, in the PTP groups.
+///
+/// Why: v1 and v2 over UDP come on ports 319 and 320. The capture loop opens one for each port.
 pub struct UdpCapture {
     socket: UdpSocket,
     pub port: u16,
 }
 
 impl UdpCapture {
-    /// Bind a PTP UDP port and join the multicast groups on every interface.
+    /// Binds a PTP UDP port and joins the multicast groups on each NIC.
+    ///
+    /// Why: the capture loop calls it two times, for 319 and 320.
+    /// Errors: the bind fails without `cap_net_bind_service`.
     pub fn open(port: u16, interfaces: &[(String, u32, [u8; 6], Ipv4Addr)]) -> io::Result<Self> {
         let socket = socket2::Socket::new(
             socket2::Domain::IPV4,
             socket2::Type::DGRAM,
             Some(socket2::Protocol::UDP),
         )?;
-        // A PTP daemon (ptp4l, or the device's own stack) very likely already
-        // holds these ports. Multicast listeners are meant to coexist; without
-        // reuse, whoever starts second simply fails.
+        // A PTP daemon (ptp4l, or the device's own stack) can already hold these ports. Multicast listeners must be
+        // able to share them. Without reuse, the second program to start fails.
         socket.set_reuse_address(true)?;
         #[cfg(unix)]
         socket.set_reuse_port(true)?;
         socket.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)).into())?;
         socket.set_read_timeout(Some(std::time::Duration::from_millis(200)))?;
-        // IP_PKTINFO: every datagram says which NIC it arrived on. A multi-homed
-        // host can carry two PTP networks on the same domain, and without the
-        // interface their grandmasters read as one contested election.
+        // IP_PKTINFO: each datagram tells on which NIC it came. A host on two networks can carry two PTP networks on
+        // the same domain. Without the NIC, their grandmasters show as one contested election.
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -220,8 +229,8 @@ impl UdpCapture {
             .chain(PTP_V1_ALT_GROUPS)
             .collect();
         for group in groups {
-            // UNSPECIFIED covers the single-homed case; per-interface joins are
-            // what make a multi-homed host hear the audio VLAN as well.
+            // UNSPECIFIED is for a host on one network. The join on each NIC lets a host on two networks also hear
+            // the audio VLAN.
             let _ = socket.join_multicast_v4(&group, &Ipv4Addr::UNSPECIFIED);
             for (_, _, _, ip) in interfaces {
                 if !ip.is_unspecified() {
@@ -232,12 +241,12 @@ impl UdpCapture {
         Ok(Self { socket, port })
     }
 
-    /// Receive one datagram. `Ok(None)` on timeout.
+    /// Receives one datagram. Gives `Ok(None)` on a timeout (200 ms). Why: the capture loop polls each socket in turn.
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Captured>> {
         match recv_with_interface(&self.socket, buf) {
             Ok((n, from, interface)) => Ok(Some(Captured {
                 payload: buf[..n].to_vec(),
-                // Refined by the parser: v1 is detected from the payload.
+                // The parser makes this more exact: it finds v1 from the payload.
                 variant: Variant::V2Udp,
                 source: from.to_string(),
                 port: Some(self.port),
@@ -256,7 +265,8 @@ impl UdpCapture {
     }
 }
 
-/// recvmsg with IP_PKTINFO: the datagram, its sender, and the NIC it came in on.
+/// Receives with `recvmsg` and IP_PKTINFO: the datagram, its sender and the NIC on which it came.
+/// Why: see the IP_PKTINFO comment in `UdpCapture::open`.
 #[cfg(target_os = "linux")]
 fn recv_with_interface(
     socket: &UdpSocket,
@@ -307,6 +317,7 @@ fn recv_with_interface(
     ))
 }
 
+/// Receives a datagram on Windows and macOS. The NIC is not known (`None`). Why: there is no IP_PKTINFO path here.
 #[cfg(not(target_os = "linux"))]
 fn recv_with_interface(
     socket: &UdpSocket,
@@ -320,24 +331,24 @@ fn recv_with_interface(
     Ok((n, ip, None))
 }
 
-/// Raw Layer 2 capture for PTP over Ethernet and gPTP.
+/// The raw Layer 2 capture of PTP over Ethernet and gPTP.
 ///
-/// Shares its approach with `apkaudio-avb-milan`'s AVDECC capture — same
-/// `AF_PACKET` socket, same multicast-membership-not-promiscuous reasoning,
-/// different EtherType and groups. Two users is not yet three, so the shared
-/// abstraction is deliberately not extracted; see this crate's README.
+/// Why: gPTP has no UDP transport. This uses the same method as the AVDECC capture of `apkaudio-avb-milan`: the same
+/// `AF_PACKET` socket, the same multicast membership (not promiscuous), a different EtherType and different groups.
+/// Two users are not yet three. Thus the shared abstraction is not made yet (see this crate's README).
 #[cfg(target_os = "linux")]
 pub struct L2Capture {
     fd: i32,
 }
 
-/// Raw Ethernet capture exists on Linux only (AF_PACKET). Elsewhere it never opens, and
-/// `Transports::open` reports why: UDP PTPv1/PTPv2 is still heard, gPTP is not.
+/// Raw Ethernet capture is on Linux only (AF_PACKET). On other OSs it never opens, and the capture loop tells why:
+/// it still hears UDP PTPv1/PTPv2, but not gPTP.
 #[cfg(not(target_os = "linux"))]
 pub struct L2Capture;
 
 #[cfg(not(target_os = "linux"))]
 impl L2Capture {
+    /// Always fails on this OS, with the reason. Why: the caller reports the missing transport as partial.
     pub fn open(_interfaces: &[(String, u32, [u8; 6], Ipv4Addr)]) -> io::Result<Self> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -345,6 +356,7 @@ impl L2Capture {
         ))
     }
 
+    /// Never receives. Why: the capture loop calls the same API on each OS.
     pub fn recv(
         &self,
         _buf: &mut [u8],
@@ -356,6 +368,7 @@ impl L2Capture {
 
 #[cfg(target_os = "linux")]
 impl Drop for L2Capture {
+    /// Closes the raw socket. Why: the file descriptor must not leak when the capture stops.
     fn drop(&mut self) {
         unsafe { libc::close(self.fd) };
     }
@@ -363,8 +376,9 @@ impl Drop for L2Capture {
 
 #[cfg(target_os = "linux")]
 impl L2Capture {
-    /// Open a raw socket filtered to EtherType 0x88F7 and join both PTP
-    /// multicast MACs on every interface.
+    /// Opens a raw socket for EtherType 0x88F7 and joins the two PTP multicast MACs on each NIC.
+    ///
+    /// Why: the capture loop calls it one time. Errors: the socket fails without `CAP_NET_RAW`.
     pub fn open(interfaces: &[(String, u32, [u8; 6], Ipv4Addr)]) -> io::Result<Self> {
         let proto = (ETHERTYPE_PTP).to_be() as i32;
         let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto) };
@@ -395,6 +409,7 @@ impl L2Capture {
         Ok(cap)
     }
 
+    /// Joins one multicast MAC on one NIC. Why: the NIC must pass the PTP frames without promiscuous mode.
     fn join_group(&self, if_index: u32, mac: [u8; 6]) -> io::Result<()> {
         let mut mreq: libc::packet_mreq = unsafe { std::mem::zeroed() };
         mreq.mr_ifindex = if_index as i32;
@@ -416,7 +431,8 @@ impl L2Capture {
         Ok(())
     }
 
-    /// Receive one frame, stripping the Ethernet (and any VLAN) header.
+    /// Receives one frame and removes the Ethernet header (and a VLAN tag). Gives `Ok(None)` on a timeout or on a
+    /// frame that is not PTP. Why: the capture loop polls it with the UDP sockets.
     pub fn recv(
         &self,
         buf: &mut [u8],
@@ -446,8 +462,7 @@ impl L2Capture {
             return Ok(None);
         };
 
-        // The destination MAC is the first hint at which flavour this is; the
-        // parser corrects it from transportSpecific.
+        // The destination MAC is the first sign of the variant. The parser corrects it from transportSpecific.
         let variant = if dst_mac == MAC_PTP_PEER_DELAY {
             Variant::Gptp
         } else {
@@ -464,11 +479,11 @@ impl L2Capture {
     }
 }
 
-/// Strip the Ethernet header (and an 802.1Q tag if present), returning the PTP
-/// payload with the destination and source MACs.
+/// Removes the Ethernet header (and an 802.1Q tag if there is one). Gives the PTP payload with the destination and
+/// source MACs, or `None` when the frame is not PTP.
 ///
-/// PTP frames on an AVB network are routinely priority-tagged — gPTP is class
-/// SR-A traffic — and the kernel only strips the tag when the NIC offloads it.
+/// Why: PTP frames on an AVB network usually have a priority tag (gPTP is class SR-A traffic). The kernel removes the
+/// tag only when the NIC offloads it.
 pub fn strip_ethernet(frame: &[u8]) -> Option<(&[u8], [u8; 6], [u8; 6])> {
     if frame.len() < 14 {
         return None;
@@ -498,6 +513,7 @@ pub fn strip_ethernet(frame: &[u8]) -> Option<(&[u8], [u8; 6], [u8; 6])> {
 mod tests {
     use super::*;
 
+    /// Makes a PTP frame to `dst`, with or without a VLAN tag.
     fn l2_frame(dst: [u8; 6], tagged: bool) -> Vec<u8> {
         let mut f = Vec::new();
         f.extend_from_slice(&dst);
@@ -522,12 +538,12 @@ mod tests {
         assert_eq!(format_uuid_local(&src), "00:0A:92:01:56:A3");
     }
 
+    /// Writes a MAC as text, with the v1 UUID format.
     fn format_uuid_local(m: &[u8; 6]) -> String {
         crate::v1::format_uuid(m)
     }
 
-    /// The two L2 destination MACs distinguish gPTP from plain 1588-over-
-    /// Ethernet before the payload is even read.
+    /// The two L2 destination MACs separate gPTP from plain 1588 over Ethernet before the parser reads the payload.
     #[test]
     fn destination_mac_separates_gptp_from_l2_ptpv2() {
         assert_ne!(MAC_PTP_PRIMARY, MAC_PTP_PEER_DELAY);
@@ -545,8 +561,8 @@ mod tests {
         assert!(strip_ethernet(&[0u8; 8]).is_none());
     }
 
-    /// Interface enumeration must work without privileges so the monitor can
-    /// still report where it would have listened when capture is denied.
+    /// The list of NICs must work without privileges. Thus the monitor can still tell where it would listen when the
+    /// capture is refused.
     #[test]
     fn interfaces_enumerate_unprivileged() {
         let ifaces = list_interfaces().expect("read /sys/class/net");
@@ -557,9 +573,8 @@ mod tests {
         }
     }
 
-    /// PTPv1's alternate subdomains live on their own multicast addresses, so
-    /// joining only the primary group makes `_ALT1`-`_ALT3` invisible in a way
-    /// that is indistinguishable from their absence.
+    /// The PTPv1 subdomains other than `_DFLT` use their own multicast addresses. If the socket joins only the primary
+    /// group, `_ALT1`-`_ALT3` are not visible, and that looks the same as no such traffic.
     #[test]
     fn v1_alternate_subdomain_groups_are_joined() {
         assert_eq!(PTP_V1_ALT_GROUPS.len(), 3);

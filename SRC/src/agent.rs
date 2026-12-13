@@ -1,34 +1,31 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! The MQTT agent: publish discovered clocks as a live stream that is never kept.
+//! The MQTT agent: it publishes the clocks that it finds as a live stream that the broker never keeps.
 //!
-//! NOTHING THIS AGENT PUBLISHES IS KEPT. Every publish goes out at QoS 0 with
-//! the retain flag clear — the one combination MQTT offers that the broker
-//! neither stores on the topic, nor queues for an absent subscriber, nor
-//! writes to its persistence file. A PTP fact is true only while a clock is on
-//! the wire saying so; a retained copy of it keeps answering long after the
-//! clock has been unplugged, and that answer is a lie the bus cannot correct
-//! because the agent that would correct it is gone too.
+//! Why: the `apk-ptp` container (bin/apk-ptp.rs) runs `run_listen_agent`, through apk-plugin-runner. The agent puts
+//! the clock table (clocks.rs) and the verdicts (diagnostics.rs) on the bus. The config.ini settings are in
+//! agent/settings.rs.
 //!
-//! That choice has a price, and this module pays it deliberately: an unkept
-//! message nobody heard is simply gone, so **everything is republished on
-//! every heartbeat**, not only what changed. Publishing just the delta is
-//! correct when the broker holds the last value and wrong when it does not —
-//! it would announce a stable clock once and leave it invisible to every
-//! subscriber that connected afterwards. So the whole picture goes out every
-//! heartbeat (`heartbeat_s`) and a subscriber is never more than that far behind. Consumers
-//! that used to read this tree while the agent was down now read nothing,
-//! which is the point.
+//! NOTHING THAT THIS AGENT PUBLISHES IS KEPT. Each publish goes out at QoS 0 with the retain flag clear. That is the
+//! one MQTT combination that the broker does not store on the topic, does not queue for an absent subscriber, and
+//! does not write to its persistence file. A PTP fact is true only while a clock on the wire tells it. A retained copy
+//! keeps its answer long after somebody unplugs the clock. That answer is false, and the bus cannot correct it,
+//! because the agent that would correct it is also gone.
 //!
-//! Still not per packet. gPTP Sync runs at 8 messages a second per port by
-//! default, and one heartbeat costs a single sweep of the clock table however
-//! many packets landed in between. The live packet-by-packet view remains the
-//! `ptp-monitor` binary's job — a tool you watch, not a state store.
+//! This choice has a cost, and this module accepts it on purpose. An unkept message that nobody heard is gone. Thus
+//! **the agent publishes everything again at each heartbeat**, not only the changes. A publish of only the delta is
+//! correct when the broker holds the last value, and wrong when it does not: the agent would announce a stable clock
+//! one time, and each subscriber that connected after that would not see it. Thus the full picture goes out at each
+//! heartbeat (`heartbeat_s`), and a subscriber is never more than one heartbeat late. Consumers that read this tree
+//! while the agent was down now read nothing. That is the purpose.
 //!
-//! Two things are deliberately NOT covered by this policy, because neither
-//! belongs to this crate: the presence document at `Discovery/ptp/{id}` and
-//! the `config.ini` publication, both owned by `apk_plugin_runner` and shared
-//! with every other plugin. Those stay retained.
+//! The agent still does not publish for each packet. gPTP Sync runs at 8 messages per second on each port by
+//! default. One heartbeat costs one sweep of the clock table, however many packets came between. The live view,
+//! packet by packet, stays the job of the `ptp-monitor` binary: a tool that a person watches, not a state store.
+//!
+//! Two things are NOT in this policy, on purpose, because neither belongs to this crate: the presence document at
+//! `Discovery/ptp/{id}` and the `config.ini` publication. `apk_plugin_runner` owns both, and shares them with each
+//! other plugin. They stay retained.
 
 use crate::diagnostics::{Diagnostics, Totals};
 use crate::flow::FlowTracker;
@@ -46,17 +43,20 @@ use apkaudio_contracts::presence;
 use apkaudio_contracts::topics::sanitize_segment;
 use std::time::{Duration, Instant};
 
-/// Retained attribute keys per clock port. Order here is the UI column order.
+mod settings;
+use settings::Settings;
+
+/// The attribute keys of each clock port. The order here is the column order of the UI.
 ///
-/// `vendor` sits directly after `clock_id` because it is a reading OF that
-/// column, not a fact beside it: the identity is a MAC with `FF:FE` inserted,
-/// and its first three bytes are the manufacturer's IEEE block. A table of four
-/// clocks called `00:07:F5:FF:FE:…` is complete and unreadable; the same table
-/// with *Bridgeco Co AG* under each one is the same data.
+/// Why: `flush` publishes one topic for each key, and the clock console panel reads them.
 ///
-/// It is published as its own key rather than folded into `clock_id`, because
-/// `clock_id` is an identity — the topic segment is built from it and the
-/// `grandmaster` column is matched against it. Decorating it would break both.
+/// `vendor` comes directly after `clock_id`, because it is a reading OF that column, not a fact beside it. The
+/// identity is a MAC with `FF:FE` in the middle, and its first three bytes are the manufacturer's IEEE block. A table
+/// of four clocks called `00:07:F5:FF:FE:…` is complete but hard to read. The same table with *Bridgeco Co AG* under
+/// each clock is the same data.
+///
+/// It is a separate key and not part of `clock_id`, because `clock_id` is an identity: the topic segment comes from
+/// it, and the `grandmaster` column is compared with it. A change to it would break both.
 pub const CLOCK_KEYS: [&str; 22] = [
     "clock_id",
     "vendor",
@@ -76,93 +76,32 @@ pub const CLOCK_KEYS: [&str; 22] = [
     "two_step",
     "subdomain",
     "messages",
-    // A VERDICT, not a measurement. Jitter, offset and drift move every
-    // heartbeat and would say very nearly the same thing five topics at a
-    // time; one word that changes only when the health does carries the
-    // finding without the noise. The numbers behind the word are in
-    // `ptp-monitor --json`, which is a document a reader asks for.
+    // A VERDICT, not a measurement. Jitter, offset and drift change at each heartbeat, and five topics would tell
+    // almost the same thing. One word that changes only when the health changes carries the finding without the
+    // noise. The numbers behind the word are in `ptp-monitor --json`, a document that a reader asks for.
     "sync_health",
     "status",
-    // `-1` while the clock is announcing — see `apkaudio_contracts::presence`.
+    // `-1` while the clock sends Announce messages. See `apkaudio_contracts::presence`.
     "last_online",
     "online_since",
 ];
 
-/// What `config.ini`'s `[ptp]` section tunes, read once at start (RP-14:
-/// intervals are config, not source).
+/// Gives the topic prefix of one clock port, from the contract's `protocols` builder (RP-07).
 ///
-/// * `heartbeat` (`heartbeat_s`) — how often the whole picture is republished.
-///   Nothing is retained, so this is not a refresh of a stored value — it is
-///   the only time a value exists. It is also the `intervalMs` every
-///   `AgentCounters` sample declares, derived from the same field so a
-///   declared interval the agent does not keep cannot happen.
-/// * `first_flush` (`first_flush_s`) — delay before the FIRST flush. Shorter
-///   than the heartbeat so a launcher checking whether discovery works does
-///   not have to wait a whole heartbeat for the first evidence. Long enough
-///   that the counters mean something: PTP Sync runs at 1-8/s, so ten seconds
-///   is hundreds of chances to have heard one.
-/// * `clock_timeout` (`clock_timeout_s`) — drop a clock that has gone quiet
-///   for this long. PTP is continuous by nature: a healthy clock is never
-///   silent for 30 s at any standard rate, so silence means gone, not idle.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Settings {
-    pub heartbeat: Duration,
-    pub first_flush: Duration,
-    pub clock_timeout: Duration,
-}
-
-impl Settings {
-    /// Every key is required, in whole seconds above zero, and a missing or
-    /// wrong one is NAMED rather than defaulted: a guessed interval is a
-    /// silent one. `first_flush_s` may not exceed `heartbeat_s`.
-    pub fn from_ini(text: &str) -> Result<Settings, String> {
-        let config = apk_plugin_runner::ini_to_json(text);
-        let section = config
-            .get(crate::self_test::MODULE)
-            .ok_or_else(|| format!("config.ini has no [{}] section", crate::self_test::MODULE))?;
-        let seconds = |key: &str| -> Result<Duration, String> {
-            let raw = section
-                .get(key)
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| format!("config.ini declares no {key}"))?;
-            let n: u64 = raw
-                .parse()
-                .map_err(|_| format!("{key} = {raw} is not whole seconds"))?;
-            if n == 0 {
-                return Err(format!("{key} = 0 is not an interval"));
-            }
-            Ok(Duration::from_secs(n))
-        };
-        let settings = Settings {
-            heartbeat: seconds("heartbeat_s")?,
-            first_flush: seconds("first_flush_s")?,
-            clock_timeout: seconds("clock_timeout_s")?,
-        };
-        if settings.first_flush > settings.heartbeat {
-            return Err(
-                "first_flush_s is above heartbeat_s: the first flush would come late".into(),
-            );
-        }
-        Ok(settings)
-    }
-}
-
-/// One clock port's prefix, from the contract's `protocols` builder rather
-/// than spelled here (RP-07). `seg` is built only from `sanitize_segment`
-/// output, digits and `-`, so the contract's refusal is unreachable.
+/// Why: the topics must come from the contract, not from text in this file. `seg` contains only the output of
+/// `sanitize_segment`, digits and `-`. Thus the contract never refuses it.
 fn device_prefix(seg: &str) -> String {
     apkaudio_contracts::topics::protocols(crate::self_test::MODULE, &["Device", seg])
         .expect("a clock's topic segment is sanitized, so always a segment")
 }
 
-/// One clock port as a presence sighting: identity = the clock identity plus
-/// port and domain (`topic_seg`, the Device tree's key), never an address.
+/// Makes the presence sighting of one clock port. The identity is the clock identity with the port and the domain
+/// (`topic_seg`, the key of the Device tree), never an address.
 ///
-/// `ptp` is the record's `extra.ptp` (ROAD-3437 step 3): the engine builds
-/// its PTP table from `Discovery/ptp/{id}/record` and reads the clock
-/// identity, domain, port and message-type set from it instead of the
-/// `clock_id` / `domain` / `port` / `messages` leaves. Nothing in it moves per
-/// heartbeat, so a steady clock never rewrites its record.
+/// Why: the runner publishes the presence document of each clock from this sighting. `ptp` is the record's
+/// `extra.ptp` (ROAD-3437 step 3): the engine makes its PTP table from `Discovery/ptp/{id}/record`. It reads the clock
+/// identity, the domain, the port and the set of message types from it, not from the `clock_id` / `domain` / `port`
+/// / `messages` leaves. Nothing in it changes at each heartbeat. Thus a steady clock never writes its record again.
 fn clock_sighting(
     topic_seg: &str,
     clock_id: &str,
@@ -191,9 +130,10 @@ fn clock_sighting(
         })
 }
 
-/// The `extra.ptp` of one clock port: the exact `clock_id` leaf string, its
-/// domain, its port number (the `port` leaf as an integer), and the sorted
-/// set of message types heard from it.
+/// Makes the `extra.ptp` of one clock port: the exact `clock_id` leaf string, its domain, its port number (the `port`
+/// leaf as an integer), and the sorted set of message types heard from it.
+///
+/// Why: `clock_sighting` puts it in the presence record, which the engine reads (see `clock_sighting`).
 fn clock_extra(clock_id: &str, clock: &crate::monitor::ClockRecord) -> DeviceRecordExtraPtp {
     DeviceRecordExtraPtp {
         clock_identity: clock_id.to_string(),
@@ -203,24 +143,27 @@ fn clock_extra(clock_id: &str, clock: &crate::monitor::ClockRecord) -> DeviceRec
     }
 }
 
-// Every publish this agent makes goes through `apk_plugin_runner::unkept`:
-// `say` (QoS 0, never retained, never stored), `restate`, `report` and
-// `publications_of` — one copy in the runner instead of one per plugin, so
-// "unkept" cannot be half-applied by a future edit that forgets an argument.
+// Each publish of this agent goes through `apk_plugin_runner::unkept`: `say` (QoS 0, never retained, never stored),
+// `restate`, `report` and `publications_of`. There is one copy in the runner, not one in each plugin. Thus a later
+// edit that forgets an argument cannot apply "unkept" only in part.
 
-/// Blocking listen loop — run on a dedicated thread.
+/// Runs the listen loop. It blocks: run it on its own thread.
+///
+/// Why: this is the agent. bin/apk-ptp.rs gives it to apk-plugin-runner (`run = [run_listen_agent]`). It opens the
+/// transports, reports what opened, and publishes the clocks at each heartbeat. When no transport opens, it reports
+/// `unavailable` and stops.
 pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
     let settings = match Settings::from_ini(crate::self_test::CONFIG_INI) {
         Ok(s) => s,
         Err(why) => {
-            // The compiled-in file is wrong: a build defect, said once, loudly.
+            // The compiled-in file is wrong: a build defect. Tell it one time, as an error.
             apk_plugin_runner::elog!(error, "🛑 [PTP] {why}");
             apk_plugin_runner::loopback::fatal(why);
             return;
         }
     };
-    // One session constructor for every plugin (credentials, unique client
-    // id, broker backoff on the drain thread): apk_plugin_runner::session.
+    // One session constructor for each plugin (credentials, a unique client id, the broker backoff on the drain
+    // thread): apk_plugin_runner::session.
     let mqtt_client = Session::new(crate::self_test::MODULE, "listen")
         .to(mqtt_host, mqtt_port)
         .capacity(64)
@@ -247,9 +190,8 @@ pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
         return;
     }
 
-    // A partial capture is still worth running, but the bus must say which
-    // half is missing — "no gPTP clocks" and "could not listen for gPTP" look
-    // identical downstream otherwise.
+    // A partial capture is still useful, but the bus must tell which half is missing. If not, "no gPTP clocks" and
+    // "could not listen for gPTP" look the same downstream.
     let detail = if transports.problems.is_empty() {
         format!(
             "{} UDP port(s), L2 {}",
@@ -264,56 +206,48 @@ pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
     } else {
         AgentReport::partial("ptp", &detail)
     };
-    // Which NIC, as a field rather than as prose. The detail line above says
-    // how many transports opened; it cannot say WHERE, and "is the hunter up"
-    // is really "is it up on the interface I care about".
+    // The NIC, as a field and not as text. The detail line above tells how many transports opened. It cannot tell
+    // WHERE, and "is the hunter up" really means "is it up on the NIC that I am interested in".
     let account = account.map(|a| a.on(transports.interfaces.iter().map(|(name, ..)| name)));
     println!(
         "🔎 [PTP] {}: {detail}",
         account.as_ref().map(|a| a.state().as_str()).unwrap_or("?")
     );
-    // Kept in hand, not just sent: unretained, this account is true for one
-    // heartbeat at a time and has to be restated for as long as it holds.
+    // Keep it, do not only send it. Without retain, this report is true for one heartbeat at a time. The agent must
+    // send it again as long as it is true.
     let state_publications = publications_of("PTP", account);
     restate(&mqtt_client, &state_publications);
 
-    // Started once per run: it owns a cache and one worker thread, and every
-    // clock on a bench tends to come from a handful of manufacturers, so this
-    // reaches steady state within a flush or two and never calls out again.
+    // Started one time for each run: it owns a cache and one worker thread. The clocks on a bench usually come from
+    // few manufacturers. Thus it becomes steady within one or two flushes and does not call out again.
     let vendors = apkaudio_maclookup::MacVendors::start();
 
     let mut tracker = FlowTracker::default();
     let mut table = ClockTable::default();
     let mut diagnostics = Diagnostics::default();
-    // The totals as of the last sample, so the growth can be published rather
-    // than the total: `Sampler` counters are monotonic and take increments.
+    // The totals at the last sample. Thus the agent can publish the increase, not the total: `Sampler` counters only
+    // increase, and take increments.
     let mut reported = Totals::default();
-    // When each clock's current spell of announcing began, keyed by the topic
-    // segment. This used to be read back out of the published-value map; with
-    // nothing retained there is no such map, and an arrival stamp is the one
-    // thing a clock cannot restate for itself on every heartbeat.
+    // The start of each clock's current period of Announce messages, with the topic segment as key. Before, the agent
+    // read this back from the map of published values. With nothing retained, there is no such map. An arrival time is
+    // the one thing that a clock cannot state for itself at each heartbeat.
     let mut spells: std::collections::HashMap<String, u64> = Default::default();
-    // The clocks as one presence document each (PLAN-3318.01), through
-    // `apk_plugin_runner::presence` — the one retained thing left here, and
-    // deliberately so: presence is the runner's contract, shared with every
-    // other plugin, and it is what says a clock has gone rather than merely
-    // stopped being restated.
-    // Start the clock in the past so the first flush lands at first_flush_s.
+    // The clocks as one presence document each (PLAN-3318.01), through `apk_plugin_runner::presence`. That is the one
+    // retained thing left here, on purpose: presence is the runner's contract, shared with each other plugin. It tells
+    // that a clock is gone, not only that the agent stopped stating it.
+    // Start the clock in the past, so that the first flush comes at first_flush_s.
     let mut last_flush = Instant::now()
         .checked_sub(settings.heartbeat - settings.first_flush)
         .unwrap_or_else(Instant::now);
 
-    // Reception counters, split by transport, published as AgentCounters
-    // (PLAN-34.02) rather than as two retained scalars.
+    // The reception counters, split by transport, published as AgentCounters (PLAN-34.02) and not as two retained
+    // values.
     //
-    // The split is diagnostic on its own: raw AF_PACKET capture sits BELOW
-    // netfilter and UDP does not, so "L2 flowing, UDP zero" is the
-    // unmistakable signature of a host firewall dropping inbound UDP — not of
-    // a network without PTP on it.
+    // The split is a diagnosis by itself. Raw AF_PACKET capture is BELOW netfilter, and UDP is not. Thus "L2 traffic,
+    // UDP zero" is the clear sign of a host firewall that drops inbound UDP, not of a network without PTP.
     //
-    // They are DECLARED at zero so the first sample carries both keys. A
-    // counter that only appears once it is non-zero makes "no PTP on this
-    // network yet" look identical to "this agent does not count that".
+    // They are DECLARED at zero, so that the first sample carries both keys. If a counter appears only when it is not
+    // zero, "no PTP on this network yet" looks the same as "this agent does not count that".
     let started_at_ms = unix_ms_now();
     let mut counters = Sampler::new(
         "apkaudio-ptp",
@@ -323,27 +257,23 @@ pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
     .expect("apkaudio-ptp is a valid topic segment");
     counters.declare("udpSeen");
     counters.declare("l2Seen");
-    // The synchronization faults, as counts rather than as levels. A lost Sync
-    // is an event that happened once and stays true; the jitter it came with
-    // is a level that is already different by the time anyone reads it, and
-    // the two do not belong in the same payload.
+    // The sync faults, as counts and not as levels. A lost Sync is an event that happened one time and stays true. The
+    // jitter at that time is a level that has changed before anyone reads it. The two do not go in the same payload.
     counters.declare("syncLost");
     counters.declare("syncReordered");
     counters.declare("reelections");
     counters.declare("grandmasterClassChanges");
 
-    // `run_paced`, not `run`: the heartbeat below must turn when every PTP
-    // packet has stopped, which is the case its grandmaster sweep exists for
-    // (LOOSE-plugin-ptp-in-agentrs-the). `None` is the per-pass pulse, at
-    // least every 200 ms; `Some` is a packet.
+    // `run_paced`, not `run`: the heartbeat below must turn when all PTP packets have stopped. Its grandmaster sweep is
+    // for that case (LOOSE-plugin-ptp-in-agentrs-the). `None` is the pulse of each pass, at least each 200 ms; `Some`
+    // is a packet.
     crate::monitor::run_paced(
         &transports,
         &mut tracker,
         |obs| {
             if let Some(obs) = &obs {
-                // TRAFFIC, counted for the loopback telemetry (ROAD-3478):
-                // every PTP message taken off the wire — UDP 319/320 or raw
-                // Ethernet — decodable or not, is one packet.
+                // TRAFFIC, counted for the loopback telemetry (ROAD-3478): each PTP message taken off the wire (UDP
+                // 319/320 or raw Ethernet), decodable or not, is one packet.
                 apk_plugin_runner::loopback::packet_received();
                 match obs {
                     Observation::V2(_, _, meta) | Observation::V1(_, meta) => {
@@ -360,10 +290,9 @@ pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
                         table.record(msg, meta);
                         diagnostics.observe(msg, meta);
                     }
-                    // PTPv1 is recorded too, widened onto the same 64-bit identity
-                    // via the EUI-64 convention. Counting it but not recording it
-                    // (which this did) made a live v1 device invisible in the tab
-                    // while the agent cheerfully reported it was listening.
+                    // The agent records PTPv1 too, made wider to the same 64-bit identity with the EUI-64 convention.
+                    // Before, it counted v1 but did not record it. A live v1 device was then not visible in the tab,
+                    // while the agent reported that it was listening.
                     Observation::V1(msg, meta) => {
                         table.record_v1(msg, meta);
                     }
@@ -373,9 +302,8 @@ pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
 
             if last_flush.elapsed() >= settings.heartbeat {
                 last_flush = Instant::now();
-                // A grandmaster that fell silent is a state change no packet
-                // announces. Without this sweep the dead master stays elected
-                // and every clock under it keeps reporting itself healthy.
+                // No packet tells that a grandmaster went silent. Without this sweep, the dead master stays elected,
+                // and each clock under it keeps its healthy state.
                 diagnostics.settle(last_flush);
                 flush(
                     &mqtt_client,
@@ -391,11 +319,9 @@ pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
                 restate(&mqtt_client, &state_publications);
             }
         },
-        // THE STALL WATCHDOG (LOOSE-plugins-playstation-printers-ptp). Asked on
-        // every pass of the capture loop, which turns at least every 200 ms
-        // (each socket's read timeout) on a silent network, so a loop that
-        // wedges without returning is an exit the container restarts
-        // (APK_PLUGIN_STALL_SECS).
+        // THE STALL WATCHDOG (LOOSE-plugins-playstation-printers-ptp). The loop asks it at each pass. On a silent
+        // network, a pass turns at least each 200 ms (the read timeout of each socket). Thus a loop that stops
+        // without a return makes the process exit, and the container starts it again (APK_PLUGIN_STALL_SECS).
         || {
             apk_plugin_runner::tick();
             false
@@ -403,7 +329,10 @@ pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
     );
 }
 
-/// Publish every known clock, and clear those that have gone quiet.
+/// Publishes each known clock, and removes the clocks that went quiet.
+///
+/// Why: the loop calls it at each heartbeat. Nothing is retained, so each value must go out each time (see the
+/// module comment). A clock silent for longer than `clock_timeout` leaves the table, and its presence goes inactive.
 fn flush(
     mqtt_client: &rumqttc::Client,
     table: &mut ClockTable,
@@ -429,9 +358,8 @@ fn flush(
         live.insert(topic_seg.clone());
         let prefix = device_prefix(&topic_seg);
 
-        // First heartbeat for this segment starts the spell; the stale sweep
-        // below drops the entry, so a clock that goes away and comes back gets
-        // a NEW spell rather than inheriting its old arrival time.
+        // The first heartbeat of this segment starts the period. The sweep below removes the entry. Thus a clock that
+        // goes away and comes back gets a NEW period, and does not keep its old arrival time.
         let online_since = *spells.entry(topic_seg.clone()).or_insert(now_secs);
 
         let quality = ClockQuality {
@@ -444,9 +372,8 @@ fn flush(
         let clock_id = format_clock_id(&clock.key.clock_identity);
         let values = [
             clock_id.clone(),
-            // Non-blocking: unknown the first time a manufacturer appears, and
-            // named from the next heartbeat on. This runs on the capture
-            // thread, where a blocking HTTP call would drop Sync messages.
+            // This does not block. The vendor is unknown the first time that a manufacturer comes, and has a name
+            // from the next heartbeat. This runs on the capture thread, where a blocking HTTP call would drop Syncs.
             vendors.vendor(&clock_id).unwrap_or_else(dash),
             clock.key.port_number.to_string(),
             clock.variant.label().to_string(),
@@ -499,20 +426,16 @@ fn flush(
             online_since.to_string(),
         ];
 
-        // The same clock as presence (PLAN-3318.01) — active since first heard.
+        // The same clock as presence (PLAN-3318.01), active since the agent first heard it.
         //
-        // IDENTITY IS THE CLOCK IDENTITY plus the port and domain — the same
-        // `topic_seg` the Device tree is keyed on. The clock identity alone
-        // is not enough: a boundary clock presents several ports, and two
-        // domains on one grandmaster are two different time references that a
-        // controller must be able to tell apart. Collapsing them would put one
-        // row where the bench has three.
+        // THE IDENTITY IS THE CLOCK IDENTITY with the port and the domain: the same `topic_seg` that is the key of
+        // the Device tree. The clock identity alone is not sufficient. A boundary clock has several ports, and two
+        // domains on one grandmaster are two different time references that a controller must tell apart. One record
+        // for them would put one row where the bench has three.
         //
-        // "Clock" is the class because that is the word `element.rs::KEYWORDS`
-        // maps to a source — which a grandmaster is, and which an ordinary
-        // clock listening for Sync is not. That distinction is the direction
-        // question, and it belongs to the bridge; what is stated here is what
-        // the thing IS.
+        // The class is "Clock", because `element.rs::KEYWORDS` maps that word to a source. A grandmaster is a source,
+        // and an ordinary clock that listens for Sync is not. That difference is the question of direction, and it
+        // belongs to the bridge. This code states only what the device IS.
         let sighting = clock_sighting(
             &topic_seg,
             &clock_id,
@@ -529,27 +452,23 @@ fn flush(
             ),
             clock_extra(&clock_id, clock),
         );
-        // Every heartbeat (heartbeat_s), for every live clock: the re-sighting
-        // that keeps the engine's `…/verified` proof fresh.
+        // At each heartbeat (heartbeat_s), for each live clock: the new sighting keeps the engine's `…/verified`
+        // proof fresh.
         apk_plugin_runner::presence::seen(&sighting, Some(&prefix));
 
-        // EVERY attribute, EVERY heartbeat. There is no dedupe here and there
-        // must not be one: skipping an unchanged value is free only while the
-        // broker is holding the last copy of it. Unretained, a skipped write
-        // is a value that no subscriber connecting later will ever see, and a
-        // clock whose attributes are static for hours — which is the normal
-        // case — would be published once and then vanish from the bus while
-        // still sitting on the wire.
+        // EACH attribute, at EACH heartbeat. There is no dedupe here, and there must not be one. To skip a value that
+        // did not change costs nothing only while the broker holds the last copy. Without retain, a skipped write is
+        // a value that no later subscriber sees. A clock whose attributes stay the same for hours (the normal case)
+        // would go out one time, and then go from the bus while it is still on the wire.
         for (key, value) in CLOCK_KEYS.iter().zip(values) {
             say(mqtt_client, format!("{prefix}/{key}"), value.into_bytes());
         }
     }
 
-    // Clocks that stopped talking. There are no topics to clear — an unkept
-    // message erases itself by not being sent again, so the twenty-two empty
-    // retained payloads this used to publish per departed clock have nothing
-    // left to delete. What still needs saying is the presence document, which
-    // is retained and belongs to the runner, not to this policy.
+    // Clocks that stopped. There are no topics to clear: an unkept message removes itself when nobody sends it
+    // again. Thus the 22 empty retained payloads that this code sent before for each departed clock have nothing to
+    // remove. The presence document still needs a word: it is retained, and it belongs to the runner, not to this
+    // policy.
     let stale: Vec<String> = spells
         .keys()
         .filter(|seg| !live.contains(*seg))
@@ -558,7 +477,7 @@ fn flush(
 
     for seg in stale {
         println!("   ⌛ [PTP] {seg} stopped announcing — dropped");
-        // `topic_seg` IS the serial, so the id follows from the stale segment.
+        // `topic_seg` IS the serial, so the id comes from the stale segment.
         apk_plugin_runner::presence::gone(&format!("ptp:{seg}"));
         apk_plugin_runner::presence::unlink(&device_prefix(&seg));
         spells.remove(&seg);
@@ -569,14 +488,12 @@ fn flush(
         .retain(|_, c| now.saturating_duration_since(c.last_seen) <= clock_timeout);
 }
 
-/// Turn the diagnostics' running totals into counter increments.
+/// Changes the running totals of the diagnostics into counter increments.
 ///
-/// `Sampler` counts monotonically and offers no way to decrease a counter,
-/// which is the contract working: a fault that happened does not un-happen.
-/// But `retain_ports` takes a departed clock's share of the totals away with
-/// it, so the subtraction can go negative — and a saturating one is the only
-/// honest reading of that. It publishes no growth for the flush in which a
-/// clock left, rather than a negative rate or a wrapped enormous one.
+/// Why: `Sampler` only counts up and cannot decrease a counter. That is correct: a fault that happened stays. But
+/// `retain_ports` removes the part of a departed clock from the totals. Thus the subtraction can be negative, and a
+/// saturating subtraction is the only correct reading. In the flush where a clock left, it publishes no increase,
+/// not a negative rate and not a very large wrapped value.
 fn count_faults(counters: &mut Sampler, reported: &mut Totals, now: Totals) {
     counters.add("syncLost", now.sync_lost.saturating_sub(reported.sync_lost));
     counters.add(
@@ -594,34 +511,28 @@ fn count_faults(counters: &mut Sampler, reported: &mut Totals, now: Totals) {
     *reported = now;
 }
 
-/// Publish what has actually been received, per transport.
+/// Publishes what came, for each transport, and the `udp_blocked` conclusion.
 ///
-/// The counts go out as `AgentCounters` on `System/Counters/apkaudio-ptp`.
-/// `startedAt` and `intervalMs` travel with them so a consumer can difference
-/// two samples into a rate and can tell a restart from a lost message. A count
-/// was never the kind of thing to retain anyway: a retained sample keeps
-/// answering after the process that measured it is dead.
+/// Why: the counts go out as `AgentCounters` on `System/Counters/apkaudio-ptp`. `startedAt` and `intervalMs` go with
+/// them. Thus a consumer can subtract two samples to get a rate, and can tell a restart from a lost message. A count
+/// must not be retained: a retained sample keeps its answer after the process that measured it stopped.
 ///
-/// `udp_blocked` is the conclusion, not the raw split — raw AF_PACKET capture
-/// sits below netfilter and UDP does not, so "L2 flowing, UDP zero" is a host
-/// firewall rather than an empty network, and four consumers read the verdict
-/// rather than re-deriving it (`launch.py`, `read-discovered-clocks.js`, the
-/// orchestrator's agent map and `interfaces_reporter.py`).
+/// `udp_blocked` is the conclusion, not the raw split. Raw AF_PACKET capture is below netfilter, and UDP is not.
+/// Thus "L2 traffic, UDP zero" is a host firewall, not an empty network. Four consumers read the conclusion and do
+/// not make it again (`launch.py`, `read-discovered-clocks.js`, the orchestrator's agent map and
+/// `interfaces_reporter.py`).
 ///
-/// IT USED TO BE RETAINED, precisely so it stayed readable while this agent
-/// was down, and it is not any more: under the unkept policy at the top of
-/// this file a firewall verdict from a dead agent is exactly the stale answer
-/// the policy exists to refuse. It is restated every heartbeat instead, so
-/// those four consumers see it within one heartbeat of subscribing and see
-/// nothing at all once the agent stops — which is the honest reading of "this
-/// host's firewall state is currently unknown".
+/// IT WAS RETAINED BEFORE, so that it stayed readable while this agent was down. It is not retained now. Under the
+/// unkept policy at the top of this file, a firewall conclusion from a dead agent is the stale answer that the policy
+/// refuses. The agent states it again at each heartbeat. Thus the four consumers see it within one heartbeat after
+/// they subscribe, and see nothing after the agent stops. That is the correct reading of "the firewall state of this
+/// host is not known now".
 fn report_reception(mqtt_client: &rumqttc::Client, counters: &Sampler, udp_open: bool) {
     match counters.publication(unix_ms_now()) {
-        // The contract's own retain flag is ignored here, as everywhere in
-        // this agent: `say` is the only way out.
+        // The contract's own retain flag is ignored here, as everywhere in this agent: `say` is the only way out.
         Ok((topic, payload, _retain)) => say(mqtt_client, topic, payload),
-        // A malformed sample is a bug in this agent, not a reason to take the
-        // capture loop down: say so once per flush and keep listening.
+        // A bad sample is a defect in this agent, not a reason to stop the capture loop. Tell it one time for each
+        // flush, and keep listening.
         Err(e) => apk_plugin_runner::elog!(warn, "⚠️  [PTP] counters not published: {e}"),
     }
 
@@ -634,9 +545,10 @@ fn report_reception(mqtt_client: &rumqttc::Client, counters: &Sampler, udp_open:
     }
 }
 
-/// Wall-clock now, in Unix milliseconds. `AgentCounters` timestamps are the
-/// x-axis every rate is divided by, so they must be wall clock and not the
-/// `Instant` the flush cadence uses.
+/// Gives the wall-clock time now, in Unix milliseconds.
+///
+/// Why: the `AgentCounters` time stamps are the x-axis of each rate. Thus they must be wall clock, not the `Instant`
+/// of the flush cadence.
 fn unix_ms_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -644,19 +556,17 @@ fn unix_ms_now() -> i64 {
         .unwrap_or(0)
 }
 
-// Report whether this agent can see the network: `AgentReport` via the
-// runner's `report` / `publications_of`. The topics and words are
-// `agent_state`'s; the retain flag is NOT — unkept, a single startup publish
-// would be heard by whoever happened to be subscribed in that instant, so the
-// entries are kept in hand and restated on every heartbeat (`restate`).
+// The report of whether this agent can see the network: `AgentReport` through the runner's `report` /
+// `publications_of`. The topics and the words come from `agent_state`. The retain flag does NOT: without retain, one
+// publish at start is heard only by those that are subscribed at that instant. Thus the agent keeps the entries and
+// states them again at each heartbeat (`restate`).
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The manifest the binary compiles in parses, declares the loopback port
-    /// and lists the keys of config.ini's [ptp] it reads (ROAD-3478).
-    /// None is unread: `enabled` is read by apk-plugin-runner (module_enabled).
+    /// The manifest that the binary compiles in parses, declares the loopback port, and lists the keys of config.ini's
+    /// [ptp] that it reads (ROAD-3478). No key is unread: apk-plugin-runner reads `enabled` (module_enabled).
     #[test]
     fn the_compiled_in_manifest_parses_and_reads_every_config_key() {
         let manifest = apkaudio_contracts::embedded_manifest!().expect("agent.toml parses");
@@ -676,19 +586,16 @@ mod tests {
         );
     }
 
-    /// The unkept policy, enforced rather than merely documented.
+    /// The unkept policy, enforced and not only documented.
     ///
-    /// Every publish in this agent goes through `apk_plugin_runner::unkept`,
-    /// the single place the QoS and retain flags are chosen (QoS 0, not retained). Every OTHER agent in this
-    /// tree publishes retained at QoS 1, so reaching for the client directly
-    /// is the natural thing for a later edit to do — and one such call would
-    /// put a PTP fact back into the broker's store, where it keeps answering
-    /// after the thing it describes is off the network. That is the exact
-    /// failure this module exists to prevent, so it is checked at the source
-    /// rather than left to review.
+    /// Each publish in this agent goes through `apk_plugin_runner::unkept`, the one place that sets the QoS and the
+    /// retain flag (QoS 0, not retained). Each OTHER agent in this tree publishes retained at QoS 1. Thus a later edit
+    /// can easily call the client directly. One such call would put a PTP fact back into the broker's store, where it
+    /// keeps its answer after the device is off the network. This module must prevent that failure. Thus the test
+    /// checks the source, and does not leave it to a review.
     ///
-    /// The needles are assembled at runtime: spelled out literally they would
-    /// appear in this test and match themselves.
+    /// The test makes the search strings at run time. Written as literals, they would be in this test and match
+    /// themselves.
     #[test]
     fn nothing_this_agent_publishes_is_kept() {
         let source = include_str!("agent.rs");
@@ -714,10 +621,9 @@ mod tests {
         }
     }
 
-    /// The clock's presence document is a contract `DeviceRecord`: it
-    /// round-trips the generated type and, in the monorepo, carries every
-    /// required key of `contracts/schemas/DeviceRecord.schema.json` and no
-    /// undeclared one. Identity is the clock identity segment, never an IP.
+    /// The clock's presence document is a contract `DeviceRecord`. It round-trips the generated type. In the monorepo,
+    /// it carries each required key of `contracts/schemas/DeviceRecord.schema.json` and no undeclared key. The identity
+    /// is the clock identity segment, never an IP.
     #[test]
     fn the_presence_document_is_a_contract_device_record() {
         use apkaudio_contracts::device_record::DeviceRecord;
@@ -773,9 +679,8 @@ mod tests {
         }
     }
 
-    /// ROAD-3437 step 3: the clock's record carries `extra.ptp` — the exact
-    /// `clock_id` leaf, the domain, the port number and the SET of message
-    /// types (no counts, so a steady clock's record never ticks).
+    /// ROAD-3437 step 3: the clock's record carries `extra.ptp`: the exact `clock_id` leaf, the domain, the port number
+    /// and the SET of message types (no counts, so that the record of a steady clock never changes).
     #[test]
     fn the_clock_extra_is_what_the_engine_reads_instead_of_the_leaves() {
         use crate::message::{Variant, parse};
@@ -820,7 +725,7 @@ mod tests {
         assert_eq!(record.extra.and_then(|e| e.ptp), Some(extra));
     }
 
-    /// RP-07: every topic here comes from a contract builder.
+    /// RP-07: each topic here comes from a contract builder.
     #[test]
     fn device_and_agent_topics_are_the_contracts() {
         assert_eq!(
@@ -841,35 +746,9 @@ mod tests {
         );
     }
 
-    /// RP-14: the cadence and the drop timeout are config, and a bad value is named.
-    #[test]
-    fn intervals_come_from_config_ini() {
-        let s = Settings::from_ini(crate::self_test::CONFIG_INI)
-            .expect("config.ini is a complete [ptp]");
-        assert_eq!(s.heartbeat, Duration::from_secs(30));
-        assert_eq!(s.first_flush, Duration::from_secs(10));
-        assert_eq!(s.clock_timeout, Duration::from_secs(30));
-        let ok = "[ptp]\nheartbeat_s = 30\nfirst_flush_s = 10\nclock_timeout_s = 30\n";
-        assert!(Settings::from_ini(ok).is_ok());
-        assert!(
-            Settings::from_ini(&ok.replace("clock_timeout_s = 30\n", ""))
-                .unwrap_err()
-                .contains("clock_timeout_s")
-        );
-        assert!(
-            Settings::from_ini(&ok.replace("heartbeat_s = 30", "heartbeat_s = soon"))
-                .unwrap_err()
-                .contains("heartbeat_s")
-        );
-        assert!(Settings::from_ini(&ok.replace("heartbeat_s = 30", "heartbeat_s = 0")).is_err());
-        assert!(
-            Settings::from_ini(&ok.replace("first_flush_s = 10", "first_flush_s = 60")).is_err()
-        );
-    }
-
     #[test]
     fn topic_segments_keep_clock_identities_readable() {
-        // Clock identities are colon-separated on the wire; topics use "_".
+        // Clock identities use colons on the wire; topics use "_".
         assert_eq!(
             sanitize_segment("00:0A:92:FF:FE:01:56:A3"),
             "00_0A_92_FF_FE_01_56_A3"
@@ -877,8 +756,8 @@ mod tests {
         assert_eq!(sanitize_segment("a/b+c#d"), "a_b_c_d");
     }
 
-    /// One device can run several ports and domains; the topic segment has to
-    /// separate them or they overwrite each other.
+    /// One device can run several ports and domains. The topic segment must keep them apart, or they write over each
+    /// other.
     #[test]
     fn segment_distinguishes_port_and_domain() {
         let id = sanitize_segment("00:0A:92:FF:FE:01:56:A3");
@@ -889,13 +768,14 @@ mod tests {
         assert_ne!(a, c, "ports must not collide");
     }
 
+    /// The panel and the readers expect 22 keys.
     #[test]
     fn key_count_is_stable() {
         assert_eq!(CLOCK_KEYS.len(), 22);
     }
 
-    /// A departing clock lowers a total that only ever rises. The subtraction
-    /// must floor at zero rather than wrap to eighteen quintillion.
+    /// A departing clock makes a total smaller, but a total must only increase. The subtraction must stop at zero, and
+    /// must not wrap to eighteen quintillion.
     #[test]
     fn a_total_that_fell_publishes_no_growth() {
         let mut counters = Sampler::new("apkaudio-ptp", 0, 1000).unwrap();
@@ -915,7 +795,7 @@ mod tests {
         );
         assert_eq!(counters.get("syncLost"), 9);
 
-        // The clock carrying those nine went away.
+        // The clock with those nine went away.
         count_faults(&mut counters, &mut reported, Totals::default());
         assert_eq!(
             counters.get("syncLost"),
@@ -923,7 +803,7 @@ mod tests {
             "the count holds, it does not wrap"
         );
 
-        // ...and the next fault after that still lands.
+        // The next fault after that is still counted.
         count_faults(
             &mut counters,
             &mut reported,

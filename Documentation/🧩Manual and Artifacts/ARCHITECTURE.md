@@ -28,16 +28,18 @@ COMPOSE_PROFILES=l2 docker compose -f PODS/POD.THICK/PLUGINS/PLUGIN.PTP/Docker/d
 | [`message.rs`](../../SRC/src/message.rs), [`v1.rs`](../../SRC/src/v1.rs) | decode PTPv2/gPTP (re-exporting the shared `apkaudio_ravenna::ptp`, PLUGIN.RAVENNA) and PTPv1 into one `PtpMessage` |
 | [`flow.rs`](../../SRC/src/flow.rs) | `FlowTracker` pairs Sync↔Follow_Up, Delay_Req↔Delay_Resp and the peer-delay chain |
 | [`diagnostics/`](../../SRC/src/diagnostics.rs) | offset, arrival jitter, BMCA election → a `Verdict` per port |
-| [`monitor.rs`](../../SRC/src/monitor.rs) | `ClockTable` and the receive loop shared by both binaries |
+| [`monitor.rs`](../../SRC/src/monitor.rs) | the receive loop that the two binaries share; it re-exports `ClockTable` |
+| [`clocks.rs`](../../SRC/src/clocks.rs) | `ClockTable`: one record for each port |
 | [`report.rs`](../../SRC/src/report.rs) | counters and the JSON snapshot |
 | [`agent.rs`](../../SRC/src/agent.rs) | `run_listen_agent`: flush, presence, counters, `udp_blocked` |
+| [`agent/settings.rs`](../../SRC/src/agent/settings.rs) | `Settings::from_ini`: the agent's values from `config.ini` |
 
 ## Data flow
 
 1. `net.rs` opens every transport it can; what it cannot open becomes the `partial` detail.
 2. `monitor::run_paced` reads frames (the agent; `ptp-monitor` uses `monitor::run`), `classify` decodes them, `FlowTracker` links each to its partner and
    `Diagnostics` folds them into per-port verdicts; `ClockTable` keeps the last word from each clock.
-3. `agent::flush` runs `first_flush_s` (10 s) after start and every `heartbeat_s` (30 s) — both `config.ini`, read by `agent::Settings::from_ini` — timed off the capture loop's per-pass pulse
+3. `agent::flush` runs `first_flush_s` (10 s) after start and every `heartbeat_s` (30 s) — both `config.ini`, read by `agent::settings::Settings::from_ini` — timed off the capture loop's per-pass pulse
    (every ≤ 200 ms), not off packets, so it still runs when all PTP traffic stops: drop clocks silent for `clock_timeout_s` (30 s) (`gone` to
    presence), then publish every live clock's 22 `CLOCK_KEYS` at
    `APK.audio/System/Protocols/ptp/Device/{clock_id}-{port}-d{domain}/{key}`, `seen` to presence,

@@ -1,11 +1,14 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! `ptp-monitor` — watch PTP traffic live, as it arrives.
+//! `ptp-monitor`: watch the PTP traffic live, as it comes.
 //!
-//! Shows every PTP message on the NIC with its conversation partner resolved:
-//! a Sync appears, then its Follow_Up is shown linked to it with the observed
-//! gap; a Pdelay_Req is followed by its Resp and Resp_Follow_Up. All three
-//! flavours — PTPv1, PTPv2 and gPTP — are decoded from the same stream.
+//! Why: a person needs to see the packets and the clocks on a NIC, without a broker. This is the hand tool beside the
+//! agent (README "`ptp-monitor`"). It uses the same capture loop (monitor.rs) as the agent, so that the two see the
+//! same stream. The live tail and its summary are one tool, so they stay in one file.
+//!
+//! The tool shows each PTP message on the NIC with its partner in the exchange. A Sync comes, then its Follow_Up
+//! shows linked to it, with the measured gap. A Pdelay_Req comes, then its Resp and its Resp_Follow_Up. The tool
+//! decodes all three kinds (PTPv1, PTPv2 and gPTP) from the same stream.
 //!
 //! ```text
 //! sudo ./ptp-monitor                 # live tail of everything
@@ -15,13 +18,11 @@
 //! sudo ./ptp-monitor --json --seconds 6   # one JSON object, nothing else
 //! ```
 //!
-//! `--json` is the machine-readable mouth of the same capture: it prints
-//! [`apkaudio_ptp::report::snapshot_json`] on stdout and every human line on
-//! stderr, so the machine reporter can pipe it straight into the Interfaces →
-//! Clock tab. Pair it with `--seconds`; without a deadline it prints nothing
-//! until interrupted.
+//! `--json` gives the same capture as data. It prints [`apkaudio_ptp::report::snapshot_json`] on stdout and each line
+//! for a person on stderr. Thus the machine reporter can send it directly into the Interfaces → Clock tab. Use it with
+//! `--seconds`: without an end time, it prints nothing until it is interrupted.
 //!
-//! Needs privileged ports (319/320) and raw capture:
+//! It needs the privileged ports (319/320) and raw capture:
 //! `sudo setcap cap_net_raw,cap_net_bind_service+eip ptp-monitor`
 
 use apkaudio_ptp::diagnostics::Diagnostics;
@@ -32,17 +33,19 @@ use apkaudio_ptp::report::{Counters, snapshot_json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+/// Reads the arguments, opens the transports, runs the capture until Ctrl-C or `--seconds`, then prints the summary
+/// or the JSON. Why: the entry point of the tool. Exit code 1 when no transport opens.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let json_only = args.iter().any(|a| a == "--json");
-    // --json implies --summary: the per-packet tail has no place in a document.
+    // --json includes --summary: the tail of each packet has no place in a document.
     let summary_only = json_only || args.iter().any(|a| a == "--summary");
     let seconds = arg_value(&args, "--seconds").and_then(|v| v.parse::<u64>().ok());
     let domain_filter = arg_value(&args, "--domain").and_then(|v| v.parse::<u8>().ok());
 
-    // Under --json stdout carries the document and nothing else, so every
-    // human line goes to stderr. A caller redirecting stdout still sees the
-    // warnings; a caller parsing it never has to strip a banner.
+    // Under --json, stdout carries only the document. Thus each line for a person goes to stderr. A caller that
+    // redirects stdout still sees the warnings. A caller that parses it never has to remove a banner.
+    /// Prints a line for a person: on stderr under --json, else on stdout.
     macro_rules! say {
         ($($arg:tt)*) => {
             if json_only { eprintln!($($arg)*) } else { println!($($arg)*) }
@@ -59,10 +62,9 @@ fn main() {
     }
     if !transports.any_open() {
         eprintln!("\n🛑 no PTP transport could be opened — nothing to listen to.");
-        // Still emit the document. "Could not listen" and "listened and heard
-        // nothing" are opposite diagnoses, and the only place that difference
-        // survives is `listening.problems` — a caller that gets no JSON at all
-        // has to guess which one it was. The exit code still says it failed.
+        // Still write the document. "Could not listen" and "listened and heard nothing" are opposite diagnoses. Only
+        // `listening.problems` keeps that difference. A caller that gets no JSON must guess which one it was. The exit
+        // code still tells the failure.
         if json_only {
             println!(
                 "{}",
@@ -104,11 +106,9 @@ fn main() {
     let mut diagnostics = Diagnostics::default();
     let mut total = 0u64;
     let mut undecodable = 0u64;
-    // Split by transport. "UDP sockets opened fine but received nothing while
-    // Layer 2 works" is not an empty network — it is the exact signature of a
-    // host firewall, because raw AF_PACKET capture sits BELOW netfilter and
-    // UDP does not. Diagnosed the hard way on this bench: ufw with a default
-    // INPUT DROP silently ate every PTPv1/PTPv2 packet while gPTP flowed.
+    // Split by transport. "The UDP sockets opened, but received nothing while Layer 2 works" is not an empty network.
+    // It is the sign of a host firewall, because raw AF_PACKET capture is BELOW netfilter and UDP is not. Found on
+    // this bench: ufw with a default INPUT DROP removed each PTPv1/PTPv2 packet, and nothing told it, while gPTP came.
     let mut udp_seen = 0u64;
     let mut l2_seen = 0u64;
     let mut last_summary = Instant::now();
@@ -162,7 +162,7 @@ fn main() {
                         msg.source_id()
                     );
 
-                    // The detail that makes each message type worth reading.
+                    // The detail that makes each message type useful to read.
                     match msg.message_type {
                         MessageType::Sync => {
                             line.push_str(if msg.is_two_step() {
@@ -199,7 +199,7 @@ fn main() {
                     }
                     println!("{line}");
 
-                    // The whole point: show what this message answered.
+                    // The purpose of the tool: show what this message answered.
                     if let Some(c) = correlation {
                         println!(
                             "           ↳ completes {} seq {} — observed {:.3}ms after it",
@@ -210,17 +210,15 @@ fn main() {
                     }
                 }
                 Observation::V1(m, meta) => {
-                    // v1 has no numeric domain, only a named subdomain; the
-                    // mapping is what lets one --domain filter cover both.
+                    // v1 has no domain number, only a subdomain name. The map lets one --domain filter cover both.
                     if domain_filter
                         .is_some_and(|d| d != apkaudio_ptp::v1::subdomain_as_domain(&m.subdomain))
                     {
                         return;
                     }
-                    // Recorded, not just counted. Counting v1 and then dropping
-                    // it is how the busiest talker on a bench becomes invisible
-                    // in a summary that reports itself healthy — the same bug
-                    // the MQTT agent already had fixed.
+                    // Record it, do not only count it. If the tool counts v1 and then drops it, the busiest sender on a
+                    // bench is not visible in a summary that tells that all is healthy. The MQTT agent had the same
+                    // defect, and it was already corrected there.
                     table.record_v1(&m, &meta);
                     if summary_only {
                         return;
@@ -246,8 +244,7 @@ fn main() {
                 }
             }
 
-            // Not under --json: stdout is the document there, and a refreshing
-            // table pasted into it would not parse.
+            // Not under --json: there, stdout is the document, and a table in it would not parse.
             if summary_only && !json_only && last_summary.elapsed() > Duration::from_secs(5) {
                 last_summary = Instant::now();
                 print_summary(
@@ -264,9 +261,8 @@ fn main() {
         || stop.load(Ordering::SeqCst) || deadline.is_some_and(|d| Instant::now() > d),
     );
 
-    // A master that fell silent during the capture is a state change no packet
-    // announces, so the last word on the elections is a sweep and not the last
-    // Announce heard.
+    // No packet tells that a master went silent during the capture. Thus a sweep gives the last word on the
+    // elections, not the last Announce heard.
     diagnostics.settle(Instant::now());
 
     if json_only {
@@ -299,10 +295,14 @@ fn main() {
     }
 }
 
+/// Gives the value after `flag` in the arguments, if any. Why: `--seconds` and `--domain` take a value.
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
 }
 
+/// Prints the clock table, the firewall warning, the diagnostics of each clock and the elections.
+///
+/// Why: `--summary` prints it approx. each 5 s, and the tool prints it at the end of a capture that is not `--json`.
 #[allow(clippy::too_many_arguments)]
 fn print_summary(
     table: &ClockTable,
@@ -318,8 +318,7 @@ fn print_summary(
         "{total} PTP messages ({undecodable} undecodable) — {udp_seen} UDP, {l2_seen} Layer 2\n"
     );
 
-    // The firewall signature. Worth shouting about: every other symptom of it
-    // looks exactly like "there is no PTP here".
+    // The firewall sign. Tell it clearly: each other symptom of it looks the same as "there is no PTP here".
     if udp_seen == 0 && !transports.udp.is_empty() {
         println!("⚠️  UDP sockets are open but received NOTHING.");
         if l2_seen > 0 {
@@ -343,7 +342,7 @@ fn print_summary(
     }
 
     let mut clocks: Vec<_> = table.clocks.values().collect();
-    // Grandmasters first, then by identity, so the important rows lead.
+    // Grandmasters first, then by identity, so that the important rows come first.
     clocks.sort_by_key(|c| (c.steps_removed.unwrap_or(u16::MAX), c.key.label()));
 
     for c in clocks {
@@ -405,10 +404,10 @@ fn print_summary(
     print_elections(diagnostics);
 }
 
-/// The three measurements, under the clock they belong to.
+/// Prints the three measurements under the clock that they belong to.
 ///
-/// Printed as lines rather than as a table because a clock that has been heard
-/// for four seconds has half of them and a table would show that as zeroes.
+/// Why lines and not a table: a clock heard for four seconds has only half of the measurements, and a table would
+/// show the missing half as zeros.
 fn print_clock_diagnostics(diagnostics: &Diagnostics, record: &apkaudio_ptp::monitor::ClockRecord) {
     let verdict = diagnostics.verdict(&record.key, record.grandmaster);
     println!(
@@ -442,9 +441,8 @@ fn print_clock_diagnostics(diagnostics: &Diagnostics, record: &apkaudio_ptp::mon
     }
 
     if let Some(offset) = diagnostics.offset.master(&record.key) {
-        // "apparent" is doing real work here: a passive listener never sees the
-        // slave's receipt stamp, so this is the host's own clock error plus the
-        // path, not the offsetFromMaster a slave computes.
+        // "apparent" is important here. A passive listener never sees the slave's receipt time stamp. Thus this is
+        // the host's own clock error plus the path, not the offsetFromMaster that a slave calculates.
         let mut line = format!(
             "│  offset       apparent {:+.3}us over {} sample(s)",
             offset.latest_nanos() as f64 / 1000.0,
@@ -486,8 +484,8 @@ fn print_clock_diagnostics(diagnostics: &Diagnostics, record: &apkaudio_ptp::mon
     }
 }
 
-/// The elections, and the diagnosis worth leading with when one has not
-/// settled.
+/// Prints the elections, with the diagnosis when an election did not end.
+/// Why: two live grandmasters in one domain is the most important finding of the summary.
 fn print_elections(diagnostics: &Diagnostics) {
     let mut domains: Vec<_> = diagnostics.election.domains.values().collect();
     domains.sort_by_key(|d| (d.domain, d.variant.label()));
@@ -557,10 +555,13 @@ fn print_elections(diagnostics: &Diagnostics) {
     }
 }
 
-/// Minimal SIGINT hook so a Ctrl-C prints the summary instead of discarding it.
+/// Installs a small SIGINT handler, so that Ctrl-C prints the summary and does not lose it.
+/// Why: a capture without `--seconds` ends with Ctrl-C.
 unsafe fn install_sigint<F: Fn() + Send + Sync + 'static>(f: F) {
     use std::sync::OnceLock;
+    /// The handler that the signal calls. It is set one time.
     static HANDLER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+    /// The C signal handler: it calls `HANDLER`.
     extern "C" fn trampoline(_sig: i32) {
         if let Some(h) = HANDLER.get() {
             h();

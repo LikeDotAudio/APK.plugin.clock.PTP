@@ -1,52 +1,48 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! ptp's self test — the clock identity still renders and still maps back to a MAC.
+//! The self test of the ptp crate: the clock identity still shows correctly, and still maps back to a MAC.
 //!
-//! Owns: the checks THIS crate can make about itself, and nothing about how
-//! they are asked for. The contract in `apkaudio_contracts::self_test` owns the
-//! two inputs, the withdrawal they perform and the words the answer may carry;
-//! this file owns what is actually true.
+//! Why a separate file: the self test is one job. The contract in `apkaudio_contracts::self_test` sets the two
+//! inputs, the withdrawal that they do and the words that the answer can use. This file only sets the checks that
+//! this crate can make about itself. The runner (bin/apk-ptp.rs, through `lib = apkaudio_ptp`) calls `self_test`.
 //!
-//! WHY IT IS A PLAIN FUNCTION AND NOT A BUS LOOP
+//! WHY THE TEST IS A FUNCTION AND NOT A BUS LOOP
 //!
-//! The check does not own the bus: since PLAN-3316.01 the plugin's own
-//! container answers `selftest_run` for this module through apk-plugin-runner
-//! (DISCOVERY.Engine/SRC/RUNNER), which calls the door below. A function over
-//! the crate's own machinery is runnable by that runner, by `cargo test`, and
-//! by a person at a terminal, and none of the three needs a broker to be up.
+//! The check does not own the bus. Since PLAN-3316.01, the plugin's own container answers `selftest_run` for this
+//! module through apk-plugin-runner (DISCOVERY.Engine/SRC/RUNNER). The runner calls the function below. A function
+//! can run from the runner, from `cargo test`, and from a person at a terminal. None of the three needs a broker.
 //! PLAN-459.01.
 //!
-//! WHAT A CHECK HERE MAY DO
+//! WHAT A CHECK IN THIS FILE CAN DO
 //!
-//! At [`Depth::Own`], nothing that leaves the process: no socket, no file
-//! outside what is baked in at compile time, no clock it does not control.
-//! Anything that reaches the host or the network is [`Depth::Device`], and the
-//! contract records it as `skipped` when the run did not ask for it — so a
-//! check filed at the wrong depth is caught rather than quietly performed.
+//! At [`Depth::Own`], a check must not go out of the process: no socket, no file other than the files compiled in,
+//! no clock that it does not control. A check that goes to the host or the network is [`Depth::Device`]. The
+//! contract records such a check as `skipped` when the run did not ask for it. Thus a check at the wrong depth is
+//! found, and it does not run without the request.
 
 use apkaudio_contracts::self_test::{Check, Depth, Report};
 
-/// The topic segment this crate owns — the `{proto}` in
-/// `APK.audio/System/Protocols/{proto}/…`, and the name its report is filed
-/// under. It must match the section in `config.ini`, which is what
-/// `config_section_still_names_this_module` below asserts.
+/// The topic segment of this crate: the `{proto}` in `APK.audio/System/Protocols/{proto}/…`, and the name of its
+/// report.
+///
+/// Why: the runner files the report under this name. It must agree with the section in `config.ini`; the check
+/// `config_section_still_names_this_module` below makes sure of that.
 pub const MODULE: &str = "ptp";
 
-/// This crate's `config.ini`, baked in at compile time.
+/// The `config.ini` of this crate, compiled into the binary.
 ///
-/// Read from the binary rather than from disk because a self test must not
-/// depend on the working directory it was launched from — the plugin image
-/// holds binaries, not this source tree, and a check that passed at a terminal
-/// and failed in the container would be worse than no check.
+/// Why: a self test must not depend on the directory from which it starts. The plugin image holds binaries, not this
+/// source tree. A check that passes at a terminal and fails in the container is worse than no check.
 pub(crate) const CONFIG_INI: &str = include_str!("../config.ini");
 
-/// Everything this crate can prove about itself at `depth`.
+/// Runs each check that this crate can make about itself at `depth`, and gives the report.
+///
+/// Why: the runner calls this when the bus asks for `selftest_run`. `cargo test` calls it too.
 pub fn self_test(depth: Depth) -> Report {
     let mut report = Report::new(MODULE, depth);
 
-    // Every crate answers these two. The first proves this crate can address
-    // its own mailbox at all; the second proves the name it addresses it with
-    // is the one the config walk publishes it under.
+    // Each crate answers these two checks. The first proves that this crate can address its own mailbox. The second
+    // proves that the name of the mailbox is the name under which the config walk publishes the crate.
     report.record(Check::from_result(
         "landing_spots_build",
         Depth::Own,
@@ -60,8 +56,8 @@ pub fn self_test(depth: Depth) -> Report {
         config_declares_module(),
     ));
 
-    // The EUI-64 mapping, both directions. A clock id that renders one way and
-    // maps back to a different MAC is how one grandmaster becomes two rows.
+    // The EUI-64 map, in the two directions. If a clock id shows one way and maps back to a different MAC, one
+    // grandmaster shows as two rows.
     const CLOCK_ID: [u8; 8] = [0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x11, 0x22, 0x33];
     report.record(Check::from_result(
         "clock_id_renders",
@@ -101,9 +97,9 @@ pub fn self_test(depth: Depth) -> Report {
     report
 }
 
-/// The four self-test topics, built. An error here is a module name that
-/// stopped being a legal topic segment — which would silently detach this
-/// crate from its own mailbox rather than fail anywhere visible.
+/// Builds the four self-test topics. An error means that the module name is no longer a correct topic segment.
+///
+/// Why: such a name disconnects this crate from its own mailbox, and nothing else shows the failure.
 fn landing_spots() -> Result<(), String> {
     use apkaudio_contracts::self_test as st;
     st::engage_topic(MODULE).map_err(|e| format!("{e:?}"))?;
@@ -115,13 +111,12 @@ fn landing_spots() -> Result<(), String> {
     Ok(())
 }
 
-/// Does `config.ini` open with `[ptp]`?
+/// Tells if `config.ini` has the section `[ptp]`.
 ///
-/// The drift this catches is quiet and total: apk-plugin-runner publishes this
-/// crate's compiled-in `config.ini` retained under the section's own name
-/// (`publish_config` in DISCOVERY.Engine/SRC/RUNNER/src/lib.rs). A section renamed without its crate puts this agent's
-/// configuration on the bus under a name nothing reads, and every display goes
-/// on showing the last good copy.
+/// Why: apk-plugin-runner publishes the compiled-in `config.ini` of this crate, retained, under the name of the
+/// section (`publish_config` in DISCOVERY.Engine/SRC/RUNNER/src/lib.rs). If the section gets a new name and the crate
+/// does not, the configuration goes on the bus under a name that nothing reads. Each display then keeps the last
+/// good copy, and nothing shows the failure.
 fn config_declares_module() -> Result<(), String> {
     let wanted = format!("[{MODULE}]");
     if CONFIG_INI.lines().any(|line| line.trim() == wanted) {
@@ -131,15 +126,13 @@ fn config_declares_module() -> Result<(), String> {
     }
 }
 
-/// The same self test, across a workspace boundary.
+/// Runs the same self test across a workspace boundary: a depth word in, JSON out.
 ///
-/// The supervisor that collects these lives in the `Core` workspace, which has
-/// its OWN lockfile and shares one `target/` with this one. A `Report` handed
-/// across that line is only the same type while the two locks agree everywhere
-/// below `apkaudio-contracts`, and when they stop agreeing the compiler says so
-/// in a message that names neither the lockfile nor the workspace. So the
-/// boundary is a serialization boundary and this is the only door through it:
-/// a depth word in, JSON out, nothing but `&str` and `String` crossing.
+/// Why: the supervisor that collects the reports is in the `Core` workspace. That workspace has its OWN lockfile and
+/// shares one `target/` with this workspace. A `Report` is the same type on the two sides only while the two locks
+/// agree on each crate below `apkaudio-contracts`. When they do not agree, the compiler error names neither the
+/// lockfile nor the workspace. Thus the boundary is a serialization boundary, and this function is the only door
+/// through it: only `&str` and `String` go across.
 pub fn self_test_json(depth_word: &str) -> String {
     apkaudio_contracts::self_test::run_as_json(MODULE, depth_word, self_test)
 }
@@ -149,17 +142,16 @@ mod tests {
     use super::*;
     use apkaudio_contracts::self_test::Verdict;
 
-    /// The self test passes against the crate it is part of. If this fails,
-    /// the crate is broken — which is the entire point of it existing.
+    /// The self test passes on the crate that it is part of. If this test fails, the crate is broken. That is the
+    /// purpose of the self test.
     #[test]
     fn the_self_test_passes_against_this_build() {
         let report = self_test(Depth::Own);
         assert_eq!(report.verdict(), Verdict::Pass, "{}", report.headline());
     }
 
-    /// A run that did not ask for the hardware does not touch it. Every check
-    /// filed at `Depth::Device` comes back `skipped`, by the contract rather
-    /// than by this crate remembering to skip it.
+    /// A run that did not ask for the hardware does not touch it. Each check at `Depth::Device` comes back
+    /// `skipped`. The contract does this, not this crate.
     #[test]
     fn a_self_depth_run_reaches_no_hardware() {
         let report = self_test(Depth::Own);
@@ -175,18 +167,16 @@ mod tests {
         }
     }
 
-    /// The name this crate files its report under is the name the bus knows it
-    /// by. A crate reporting under a name nothing subscribes to is a self test
-    /// that passes into the void.
+    /// The name of the report of this crate is the name that the bus knows. If a crate reports under a name that
+    /// nothing subscribes to, its self test passes and nobody sees it.
     #[test]
     fn the_module_name_is_a_legal_topic_segment() {
         assert!(apkaudio_contracts::topics::is_segment(MODULE));
         assert_eq!(landing_spots(), Ok(()));
     }
 
-    /// The door the supervisor uses answers the same thing the typed function
-    /// does. Two answers to one question is the failure a second entry point
-    /// invites, so the two are tied together here rather than trusted.
+    /// The supervisor's door gives the same answer as the typed function. A second entry point can give a second
+    /// answer to one question. Thus this test ties the two together.
     #[test]
     fn the_json_door_answers_what_the_typed_one_does() {
         let typed = self_test(Depth::Own);

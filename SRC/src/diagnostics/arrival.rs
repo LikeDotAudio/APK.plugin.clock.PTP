@@ -1,57 +1,54 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! Packet inter-arrival: rate, jitter and loss, one message stream at a time.
+//! Packet arrival timing: the rate, the jitter and the loss of each message stream.
+//!
+//! Why a separate file: the arrival reading is one of the three diagnostics. diagnostics.rs holds an `ArrivalWatch`
+//! and uses its streams for the verdict. report.rs and bin/ptp-monitor.rs show the numbers.
 
 use crate::flow::PortKey;
 use crate::message::{MessageType, PtpMessage};
 use std::collections::HashMap;
 use std::time::Instant;
 
-/// One stream of messages: a single port emitting a single message type.
+/// One stream of messages: one port that sends one message type.
 ///
-/// PTP keeps a separate `sequenceId` counter per message type per port, so
-/// this is also the exact scope within which a sequence gap means a message
-/// went missing. Keyed any wider — per port, say — a Sync and an Announce
-/// share a counter space they do not share on the wire, and every second
-/// packet reads as a hole.
+/// Why: PTP keeps a separate `sequenceId` counter for each message type on each port. Thus this key is the exact
+/// scope in which a gap in the sequence means a lost message. With a wider key (for example, one for each port), a
+/// Sync and an Announce share one counter, which they do not share on the wire. Then each second packet shows as a gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StreamKey {
     pub port: PortKey,
     pub message_type: MessageType,
 }
 
-/// Arrival timing for one stream, accumulated packet by packet.
+/// The arrival timing of one stream, added packet by packet.
+///
+/// Why: the verdict and the report need the rate, the spread and the loss of each stream.
 ///
 /// WHAT THESE NUMBERS ARE, AND WHAT THEY ARE NOT
 ///
-/// Every interval here is measured between two arrivals at *this capture
-/// point*, with a userspace read in the middle. That makes the spread a FLOOR
-/// on the network's packet delay variation, never the network's figure alone:
-/// our own scheduling is in it. It is still the right instrument for the three
-/// questions a dropout actually raises —
+/// Each interval is the time between two arrivals at *this capture point*, with a user-space read between them. Thus
+/// the spread is a MINIMUM of the network's packet delay variation, and never the network's value alone: our own
+/// scheduling is in it. It is still the correct tool for the three questions that a dropout gives:
 ///
-///   * is the master still emitting at the rate it advertises (`rate_error`),
-///   * is the spacing coming apart (`jitter`, `variation_peak`),
-///   * are messages going missing (`lost`, `loss_ratio`)
+///   * does the master still send at the rate that it announces (`rate_error`),
+///   * does the spacing become irregular (`jitter`, `variation_peak`),
+///   * do messages go missing (`lost`, `loss_ratio`).
 ///
-/// — because all three are answered by *change*, and the constant part of our
-/// own overhead cancels out of a change. Reporting an absolute nanosecond
-/// figure as "the network's jitter" is the one reading this must not invite,
-/// which is why nothing here is named for the network.
+/// A *change* answers all three questions, and the constant part of our own overhead cancels out of a change. This
+/// reading must not invite a user to show an absolute value in nanoseconds as "the network's jitter". For this
+/// reason, no name in this file names the network.
 ///
-/// Variance is Welford's, not a sum of squares: a Sync stream at 8/s over an
-/// hour is 28,800 samples of a number near 0.125, and the naive form loses the
-/// spread into the mean long before that.
+/// The variance uses Welford's method, not a sum of squares. A Sync stream at 8 messages/s for one hour gives 28,800
+/// samples of a value near 0.125. The simple method loses the spread into the mean long before that.
 #[derive(Debug, Clone)]
 pub struct Cadence {
     pub count: u64,
-    /// The rate this stream ADVERTISES, from `logMessageInterval`, in seconds.
+    /// The rate that this stream ANNOUNCES, from `logMessageInterval`, in seconds.
     ///
-    /// Only set for the message types whose interval field describes their own
-    /// rate. On a Delay_Resp the same byte carries `logMinDelayReqInterval` —
-    /// an instruction to the requester, not a description of this stream — and
-    /// reading it as a cadence would report every well-behaved master as
-    /// running at the wrong rate.
+    /// This is set only for the message types whose interval field gives their own rate. On a Delay_Resp, the same
+    /// byte carries `logMinDelayReqInterval`. That is an instruction to the requester, not the rate of this stream.
+    /// If the watch read it as a rate, each correct master would show the wrong rate.
     pub expected_interval: Option<f64>,
     pub first_at: Instant,
     pub last_at: Instant,
@@ -63,8 +60,8 @@ pub struct Cadence {
     previous_interval: Option<f64>,
     pub variation_samples: u64,
     variation_total: f64,
-    /// Largest single arrival-to-arrival swing seen, in seconds. This is the
-    /// IPDV of RFC 3393 taken pairwise, and it is what a buffer has to absorb.
+    /// The largest swing from one arrival interval to the next, in seconds. This is the IPDV of RFC 3393, taken in
+    /// pairs. A buffer must absorb this swing.
     pub variation_peak: f64,
     previous_sequence: Option<u16>,
     pub lost: u64,
@@ -73,6 +70,7 @@ pub struct Cadence {
 }
 
 impl Cadence {
+    /// Makes an empty record that starts at `at`. Why: `ArrivalWatch` makes one for each new stream.
     fn new(at: Instant) -> Self {
         Self {
             count: 0,
@@ -95,46 +93,45 @@ impl Cadence {
         }
     }
 
-    /// Mean seconds between arrivals, once there are two arrivals to divide.
+    /// Gives the mean time between arrivals, in seconds, after two arrivals. Why: `rate_error` and the report use it.
     pub fn mean_interval(&self) -> Option<f64> {
         (self.intervals > 0).then_some(self.running_mean)
     }
 
-    /// Standard deviation of the interval, in seconds — the spread that a
-    /// receiver's buffer is sized against.
+    /// Gives the standard deviation of the interval, in seconds: the spread for which a receiver sizes its buffer.
     ///
-    /// Needs two intervals, not two packets: one interval has no spread, and
-    /// the sample variance would divide by zero to say so.
+    /// Why it needs two intervals, not two packets: one interval has no spread, and the sample variance would divide
+    /// by zero.
     pub fn jitter(&self) -> Option<f64> {
         (self.intervals > 1).then(|| (self.squared_deviations / (self.intervals - 1) as f64).sqrt())
     }
 
-    /// Mean magnitude of the swing between consecutive intervals.
+    /// Gives the mean size of the swing between two intervals in sequence. Why: the report shows it beside the peak.
     pub fn variation_mean(&self) -> Option<f64> {
         (self.variation_samples > 0).then(|| self.variation_total / self.variation_samples as f64)
     }
 
-    /// How far the observed rate sits from the advertised one, as a fraction.
+    /// Gives the difference between the measured rate and the announced rate, as a part of the announced rate.
     ///
-    /// `0.02` is a master running 2% slow. A master that has stopped
-    /// disciplining itself drifts here before it drifts anywhere a listener
-    /// can hear, which is the whole reason to watch it.
+    /// Why: `0.02` is a master 2 % slow. A master that no longer controls itself drifts here before a listener can
+    /// hear it. That is the reason to watch it.
     pub fn rate_error(&self) -> Option<f64> {
         let expected = self.expected_interval?;
         let observed = self.mean_interval()?;
         (expected > 0.0).then(|| (observed - expected) / expected)
     }
 
-    /// Fraction of this stream's messages that never arrived.
+    /// Gives the part of this stream's messages that never came.
     ///
-    /// Counted from sequence gaps, so a message the capture itself dropped is
-    /// indistinguishable from one the network dropped. Both are real to a
-    /// listener downstream of this NIC, and neither is invented.
+    /// Why: the verdict is lossy above a limit. The watch counts gaps in the sequence. Thus a message that the capture
+    /// dropped looks the same as a message that the network dropped. A listener after this NIC loses both, and the
+    /// watch makes up neither.
     pub fn loss_ratio(&self) -> Option<f64> {
         let expected = self.count + self.lost;
         (expected > 0).then(|| self.lost as f64 / expected as f64)
     }
 
+    /// Adds one arrival: the interval, the spread, the announced rate and the sequence. Why: `ArrivalWatch::observe`.
     fn observe(&mut self, message: &PtpMessage, at: Instant) {
         if self.count > 0 {
             let interval = at.saturating_duration_since(self.last_at).as_secs_f64();
@@ -161,13 +158,11 @@ impl Cadence {
         self.follow_sequence(message.sequence_id);
     }
 
-    /// Account for one sequence number against the last one seen.
+    /// Counts one sequence number against the last one.
     ///
-    /// Sequence IDs are 16-bit and wrap, so the comparison is a wrapping
-    /// difference and not `>`. Half the space is read as forward and half as
-    /// backward, which is the only reading that survives the wrap: at
-    /// 65535 → 0 the naive form reports 65535 lost messages on a stream that
-    /// lost none, and does it once per two hours on a gPTP Sync.
+    /// Why the difference wraps and is not `>`: sequence IDs have 16 bits and wrap. The watch reads half of the space
+    /// as forward and half as backward. Only that reading is correct at the wrap. At 65535 → 0, the simple form shows
+    /// 65535 lost messages on a stream that lost none, one time each two hours on a gPTP Sync.
     fn follow_sequence(&mut self, sequence: u16) {
         let Some(previous) = self.previous_sequence else {
             self.previous_sequence = Some(sequence);
@@ -180,15 +175,15 @@ impl Cadence {
                 self.lost += u64::from(forward) - 1;
                 self.previous_sequence = Some(sequence);
             }
-            // Behind the highest seen: a reorder, or a talker that restarted
-            // its counter. Either way the gap it appears to leave is not loss,
-            // and the high-water mark must not move backwards.
+            // Before the highest sequence: a reorder, or a sender that started its counter again. The gap that it seems
+            // to leave is not loss, and the highest mark must not go back.
             _ => self.reordered += 1,
         }
     }
 }
 
-/// Whether this message type's `logMessageInterval` describes its own rate.
+/// Tells if the `logMessageInterval` of this message type gives its own rate (Sync, Announce, Pdelay_Req).
+/// Why: see `Cadence::expected_interval`.
 fn advertises_own_rate(message_type: MessageType) -> bool {
     matches!(
         message_type,
@@ -196,13 +191,16 @@ fn advertises_own_rate(message_type: MessageType) -> bool {
     )
 }
 
-/// Every stream seen, keyed by port and message type.
+/// Each stream that the capture heard, with the port and the message type as the key.
+///
+/// Why: `Diagnostics` holds one, and the verdict reads the Sync stream of a port from it.
 #[derive(Default)]
 pub struct ArrivalWatch {
     pub streams: HashMap<StreamKey, Cadence>,
 }
 
 impl ArrivalWatch {
+    /// Adds one message to its stream. Why: `Diagnostics::observe` calls it for each message.
     pub fn observe(&mut self, message: &PtpMessage, at: Instant) {
         let key = StreamKey {
             port: PortKey::of(message),
@@ -214,6 +212,7 @@ impl ArrivalWatch {
             .observe(message, at);
     }
 
+    /// Gives the stream of one port and message type. Why: the verdict and the report read one stream at a time.
     pub fn stream(&self, port: &PortKey, message_type: MessageType) -> Option<&Cadence> {
         self.streams.get(&StreamKey {
             port: *port,
@@ -221,7 +220,7 @@ impl ArrivalWatch {
         })
     }
 
-    /// Forget streams whose port is gone, so the memory follows the clock table.
+    /// Removes the streams of ports that are gone. Why: the memory must follow the clock table.
     pub fn retain_ports(&mut self, keep: impl Fn(&PortKey) -> bool) {
         self.streams.retain(|key, _| keep(&key.port));
     }
@@ -235,7 +234,7 @@ mod tests {
 
     const GM: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
 
-    /// A Sync with `logMessageInterval` -3, the standard gPTP 125ms rate.
+    /// A Sync with `logMessageInterval` -3, the standard gPTP rate of 125 ms.
     fn sync(sequence: u16) -> PtpMessage {
         let mut payload = vec![0u8; 34];
         payload[0] = 1 << 4;
@@ -249,6 +248,7 @@ mod tests {
         parse(&payload, Variant::V2Ethernet).unwrap()
     }
 
+    /// Feeds a Sync stream that starts at sequence `from`, with the given gaps in seconds.
     fn feed(watch: &mut ArrivalWatch, start: Instant, gaps: &[f64], from: u16) {
         let mut at = start;
         let mut sequence = from;
@@ -275,8 +275,8 @@ mod tests {
         assert_eq!(cadence.lost, 0);
     }
 
-    /// The advertised rate is the thing an observed rate is judged against —
-    /// a master 20% slow is a fault long before anything sounds wrong.
+    /// The watch measures the rate against the announced rate. A master 20 % slow is a fault long before a listener
+    /// hears a problem.
     #[test]
     fn rate_error_is_measured_against_the_advertised_interval() {
         let mut watch = ArrivalWatch::default();
@@ -290,8 +290,7 @@ mod tests {
         );
     }
 
-    /// One late packet in an otherwise even stream is what a buffer has to
-    /// absorb, and the peak swing is the number that sizes it.
+    /// One late packet in a regular stream is what a buffer must absorb. The peak swing is the value that sizes it.
     #[test]
     fn a_single_late_packet_shows_up_as_peak_variation() {
         let mut watch = ArrivalWatch::default();
@@ -302,7 +301,7 @@ mod tests {
             0,
         );
         let cadence = watch.streams.values().next().unwrap();
-        // 0.400 - 0.125 arriving, then 0.125 - 0.400 leaving: both 0.275.
+        // 0.400 - 0.125 when it comes, then 0.125 - 0.400 after it: both are 0.275.
         assert!((cadence.variation_peak - 0.275).abs() < 1e-9);
         assert!((cadence.longest - 0.400).abs() < 1e-9);
         assert!(cadence.jitter().unwrap() > 0.1);
@@ -319,9 +318,8 @@ mod tests {
         assert!((cadence.loss_ratio().unwrap() - 0.6).abs() < 1e-9);
     }
 
-    /// The bug this wrapping comparison exists to prevent: at 65535 -> 0 a
-    /// naive `sequence - previous` reports 65535 lost on a stream that lost
-    /// nothing, once every two hours at the standard gPTP Sync rate.
+    /// The defect that the wrapped difference prevents: at 65535 -> 0, a simple `sequence - previous` shows 65535
+    /// lost messages on a stream that lost none, one time each two hours at the standard gPTP Sync rate.
     #[test]
     fn the_sequence_wrap_is_not_sixty_five_thousand_lost_messages() {
         let mut watch = ArrivalWatch::default();
@@ -346,8 +344,8 @@ mod tests {
         assert_eq!(cadence.lost, 0);
     }
 
-    /// A reordered arrival must not drag the high-water mark backwards, or
-    /// the next in-order message reads as thousands of lost ones.
+    /// A reordered arrival must not move the highest mark back. If it did, the next message in order would show as
+    /// thousands of lost messages.
     #[test]
     fn a_reordered_arrival_does_not_manufacture_loss() {
         let mut watch = ArrivalWatch::default();
@@ -361,8 +359,8 @@ mod tests {
         assert_eq!(cadence.lost, 0);
     }
 
-    /// Sync and Announce keep separate sequence counters on the wire. Merged
-    /// into one stream they would read as a hole every other packet.
+    /// Sync and Announce have separate sequence counters on the wire. In one stream, they would show a gap at each
+    /// second packet.
     #[test]
     fn message_types_are_separate_streams() {
         let mut watch = ArrivalWatch::default();
@@ -377,8 +375,7 @@ mod tests {
         }
     }
 
-    /// One packet is not a rate, and one interval is not a spread. Both must
-    /// say so rather than report a confident zero.
+    /// One packet is not a rate, and one interval is not a spread. The two functions must give nothing, not a zero.
     #[test]
     fn too_few_samples_report_nothing_rather_than_zero() {
         let mut watch = ArrivalWatch::default();

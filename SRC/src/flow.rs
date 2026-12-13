@@ -1,9 +1,13 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! Conversation tracking — turning a stream of packets into exchanges.
+//! Flow tracking: the monitor makes exchanges from a stream of packets.
 //!
-//! A PTP capture read message-by-message is nearly useless: what matters is
-//! which messages belong together. Three exchanges carry the whole protocol:
+//! Why a separate file: the pairing of messages is one job. It is apart from the capture (net.rs) and from the
+//! readings (diagnostics/). monitor.rs, the diagnostics, agent.rs and bin/ptp-monitor.rs use `FlowTracker` and
+//! `PortKey`.
+//!
+//! A PTP capture read one message at a time has little use. The important fact is which messages go together.
+//! Three exchanges carry the full protocol:
 //!
 //! ```text
 //! Two-step sync        master ──Sync(seq N)──▶ slave
@@ -17,24 +21,23 @@
 //!                      B ──Pdelay_Resp_Follow_Up(seq K, t3)──▶ A
 //! ```
 //!
-//! Messages are correlated by `sequenceId` **scoped to the sender's port
-//! identity and domain**. Sequence IDs are per-port counters, so two clocks
-//! will happily both be on sequence 4521 at the same moment; a global map keyed
-//! on the sequence alone would pair a Follow_Up from one grandmaster with a
-//! Sync from another and report a plausible, entirely fictional delta.
+//! The tracker pairs messages by `sequenceId` **in the scope of the sender's port identity and domain**. Each port
+//! has its own sequence counter. Thus two clocks can both be on sequence 4521 at the same time. A map with only the
+//! sequence as its key can pair a Follow_Up from one grandmaster with a Sync from a different grandmaster. The result
+//! is a delta that looks correct but is false.
 //!
-//! Responses are keyed by the *requester's* identity rather than the sender's,
-//! because that is what makes a Delay_Resp find the Delay_Req it answers.
+//! The tracker files a response under the identity of the *requester*, not of the sender. Thus a Delay_Resp finds
+//! the Delay_Req that it answers.
 
 use crate::message::{MessageType, PtpMessage, Variant};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Identifies one PTP port: who is talking, in which domain, on which variant.
+/// Identifies one PTP port: the clock, the port number, the domain and the variant.
 ///
-/// The variant is part of the key because a device running v2 and gPTP on the
-/// same NIC is *two* logical clocks that may not even agree, and merging them
-/// would hide exactly the disagreement worth seeing.
+/// Why: the tracker and the clock table use it as a key. The variant is part of the key: a device that runs v2 and
+/// gPTP on the same NIC is *two* logical clocks that can disagree. If the two were one key, the monitor would hide
+/// the disagreement that the user must see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PortKey {
     pub clock_identity: [u8; 8],
@@ -44,6 +47,7 @@ pub struct PortKey {
 }
 
 impl PortKey {
+    /// Gives the key of the sender of `msg`. Why: each opener and each Follow_Up is filed under its sender.
     pub fn of(msg: &PtpMessage) -> Self {
         Self {
             clock_identity: msg.source_clock_identity,
@@ -53,7 +57,7 @@ impl PortKey {
         }
     }
 
-    /// The key a response should be filed under: the requester's port.
+    /// Gives the key under which a response is filed: the requester's port. Why: see the module comment.
     fn of_requester(msg: &PtpMessage) -> Option<Self> {
         Some(Self {
             clock_identity: msg.requesting_clock_identity?,
@@ -63,6 +67,7 @@ impl PortKey {
         })
     }
 
+    /// Writes the key as `<clock id>/<port>`. Why: the monitor's lines and the clock table show it.
     pub fn label(&self) -> String {
         format!(
             "{}/{}",
@@ -72,44 +77,49 @@ impl PortKey {
     }
 }
 
-/// A message that completed an exchange started by an earlier one.
+/// A message that completed an exchange that an earlier message started.
+///
+/// Why: the monitor shows each pair, and the diagnostics use the pair to read the offset.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Correlation {
-    /// What the earlier message was.
+    /// The kind of the earlier message.
     pub responds_to: MessageType,
-    /// The shared sequence ID.
+    /// The sequence ID of the two messages.
     pub sequence_id: u16,
-    /// Wall-clock gap between the two, as observed at *this* capture point.
+    /// The wall-clock time between the two messages, as this capture point sees it.
     ///
-    /// Not a protocol measurement: it is arrival-to-arrival on our NIC,
-    /// inflated by our own scheduling. Useful for spotting a Follow_Up that
-    /// took 40ms; useless for computing offset. The protocol's own numbers
-    /// live in the timestamp fields.
+    /// This is not a protocol measurement. It is the time from arrival to arrival on our NIC, and our own
+    /// scheduling makes it larger. Use it to find a Follow_Up that came 40 ms late. Do not use it to calculate the
+    /// offset. The protocol's own values are in the time stamp fields.
     pub observed_gap: Duration,
 }
 
-/// A pending message awaiting its partner.
+/// A message that waits for its partner. Why: `FlowTracker` keeps one for each open exchange.
 struct Pending {
     seen_at: Instant,
     message_type: MessageType,
 }
 
-/// Tracks in-flight exchanges and reports completions.
+/// Keeps the open exchanges and tells when one completes.
+///
+/// Why: the monitor and the agent feed each message to one tracker, and show or count each pair that it finds.
 pub struct FlowTracker {
     pending: HashMap<(PortKey, MessageType, u16), Pending>,
-    /// Anything unanswered for longer than this is abandoned. Sequence IDs are
-    /// 16-bit and wrap; without expiry a lost Follow_Up would leave an entry
-    /// that a wrapped sequence 65536 messages later would falsely complete.
+    /// The tracker removes an exchange that has no answer after this time. Sequence IDs have 16 bits and wrap.
+    /// Without this limit, a lost Follow_Up leaves an entry, and a wrapped sequence 65536 messages later completes it
+    /// in error.
     timeout: Duration,
 }
 
 impl Default for FlowTracker {
+    /// Makes a tracker with a 10 s limit. Why: 10 s is much longer than each exchange and much shorter than a wrap.
     fn default() -> Self {
         Self::new(Duration::from_secs(10))
     }
 }
 
 impl FlowTracker {
+    /// Makes a tracker that removes an open exchange after `timeout`. Why: the tests set a known limit.
     pub fn new(timeout: Duration) -> Self {
         Self {
             pending: HashMap::new(),
@@ -117,17 +127,17 @@ impl FlowTracker {
         }
     }
 
-    /// Feed one message. Returns the exchange it completed, if any.
+    /// Feeds one message to the tracker. Returns the exchange that it completed, if any.
+    ///
+    /// Why: this is the one entry point. The capture loop calls it for each v2 or gPTP message.
     pub fn observe(&mut self, msg: &PtpMessage, now: Instant) -> Option<Correlation> {
         self.expire(now);
 
         match msg.message_type {
-            // Openers: recorded, awaiting their partner.
+            // Openers: the tracker records them, and they wait for their partner.
             MessageType::Sync => {
-                // A one-step Sync carries its own timestamp and no Follow_Up
-                // will ever come. Recording it would leave an entry that only
-                // ever expires — and would imply to a reader that something is
-                // missing when nothing is.
+                // A one-step Sync carries its own time stamp, and no Follow_Up comes. Do not record it: the entry
+                // could only expire, and it would tell a reader that a message is missing when none is.
                 if msg.is_two_step() {
                     self.remember(msg, now);
                 }
@@ -138,12 +148,12 @@ impl FlowTracker {
                 None
             }
 
-            // Follow_Up answers this same port's own Sync.
+            // A Follow_Up answers the Sync of the same port.
             MessageType::FollowUp => {
                 self.complete(PortKey::of(msg), MessageType::Sync, msg.sequence_id, now)
             }
 
-            // Responses are filed under the requester's port, not the sender's.
+            // The tracker files a response under the requester's port, not under the sender's port.
             MessageType::DelayResp => {
                 let key = PortKey::of_requester(msg)?;
                 self.complete(key, MessageType::DelayReq, msg.sequence_id, now)
@@ -151,8 +161,8 @@ impl FlowTracker {
             MessageType::PdelayResp => {
                 let key = PortKey::of_requester(msg)?;
                 let done = self.complete(key, MessageType::PdelayReq, msg.sequence_id, now);
-                // The responder may still send a Pdelay_Resp_Follow_Up; record
-                // this response so that third leg can be matched too.
+                // The responder can send a Pdelay_Resp_Follow_Up after this. Record this response, so that the
+                // tracker can also pair the third message.
                 if msg.is_two_step() {
                     self.remember_as(
                         PortKey::of(msg),
@@ -174,10 +184,12 @@ impl FlowTracker {
         }
     }
 
+    /// Records `msg` as an opener under its sender. Why: Sync, Delay_Req and Pdelay_Req wait for a partner.
     fn remember(&mut self, msg: &PtpMessage, now: Instant) {
         self.remember_as(PortKey::of(msg), msg.message_type, msg.sequence_id, now);
     }
 
+    /// Records an opener under a given key and kind. Why: a two-step Pdelay_Resp is filed as an opener too.
     fn remember_as(&mut self, key: PortKey, mt: MessageType, seq: u16, now: Instant) {
         self.pending.insert(
             (key, mt, seq),
@@ -188,6 +200,7 @@ impl FlowTracker {
         );
     }
 
+    /// Removes the opener that a message answers, and gives the pair. Why: `observe` calls it for each answer.
     fn complete(
         &mut self,
         key: PortKey,
@@ -203,13 +216,14 @@ impl FlowTracker {
         })
     }
 
+    /// Removes each open exchange older than the limit. Why: see the `timeout` field.
     fn expire(&mut self, now: Instant) {
         let timeout = self.timeout;
         self.pending
             .retain(|_, p| now.saturating_duration_since(p.seen_at) < timeout);
     }
 
-    /// How many exchanges are currently unanswered.
+    /// Gives the number of exchanges that have no answer now. Why: the monitor shows it, and the tests check it.
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -223,6 +237,7 @@ mod tests {
     const GM: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
     const OTHER: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x00, 0x00, 0x01];
 
+    /// Makes a v2 message of kind `mt` from clock `clock`, with a body of the correct length.
     fn msg(mt: u8, seq: u16, clock: [u8; 8], two_step: bool, domain: u8) -> PtpMessage {
         let mut p = vec![0u8; 34];
         p[0] = (1 << 4) | mt;
@@ -261,9 +276,8 @@ mod tests {
         assert_eq!(t.pending_count(), 0);
     }
 
-    /// The bug this design exists to prevent: two grandmasters both on
-    /// sequence 4521. A tracker keyed on the sequence alone would pair the
-    /// wrong Sync with the wrong Follow_Up and report a fictional delta.
+    /// The defect that this design prevents: two grandmasters both on sequence 4521. A tracker that used only the
+    /// sequence as its key would pair the wrong Sync with the wrong Follow_Up and give a false delta.
     #[test]
     fn identical_sequence_ids_from_different_clocks_do_not_cross_match() {
         let mut t = FlowTracker::default();
@@ -272,13 +286,13 @@ mod tests {
         t.observe(&msg(0x0, 4521, OTHER, true, 0), now);
         assert_eq!(t.pending_count(), 2);
 
-        // GM's Follow_Up must complete GM's Sync and leave OTHER's alone.
+        // GM's Follow_Up must complete GM's Sync and must not touch the Sync of OTHER.
         let c = t.observe(&msg(0x8, 4521, GM, true, 0), now).unwrap();
         assert_eq!(c.sequence_id, 4521);
         assert_eq!(t.pending_count(), 1, "the other clock's Sync must survive");
     }
 
-    /// The same clock in two domains is two independent conversations.
+    /// The same clock in two domains has two independent exchanges.
     #[test]
     fn domains_do_not_cross_match() {
         let mut t = FlowTracker::default();
@@ -289,8 +303,8 @@ mod tests {
         assert_eq!(t.pending_count(), 1, "domain 127's Sync must survive");
     }
 
-    /// A one-step Sync has no Follow_Up coming. Recording it would leave an
-    /// entry that only ever expires, implying something went missing.
+    /// No Follow_Up comes for a one-step Sync. If the tracker recorded the Sync, the entry could only expire, and it
+    /// would tell a reader that a message is missing.
     #[test]
     fn one_step_sync_is_not_left_pending() {
         let mut t = FlowTracker::default();
@@ -301,13 +315,13 @@ mod tests {
         assert_eq!(t.pending_count(), 0);
     }
 
-    /// Delay_Resp is filed under the requester, so it finds the Delay_Req it
-    /// answers rather than a message from the responder.
+    /// The tracker files a Delay_Resp under the requester. Thus it finds the Delay_Req that it answers, not a message
+    /// from the responder.
     #[test]
     fn delay_resp_matches_the_requesters_delay_req() {
         let mut t = FlowTracker::default();
         let now = Instant::now();
-        // OTHER asks, GM answers.
+        // OTHER asks, and GM answers.
         t.observe(&msg(0x1, 55, OTHER, false, 0), now);
         let c = t
             .observe(&msg(0x9, 55, GM, false, 0), now)
@@ -315,7 +329,7 @@ mod tests {
         assert_eq!(c.responds_to, MessageType::DelayReq);
     }
 
-    /// The gPTP three-legged peer-delay exchange, end to end.
+    /// The gPTP peer-delay exchange of three messages, from start to end.
     #[test]
     fn peer_delay_chain_correlates_both_legs() {
         let mut t = FlowTracker::default();
@@ -327,7 +341,7 @@ mod tests {
             .expect("resp matches req");
         assert_eq!(resp.responds_to, MessageType::PdelayReq);
 
-        // ...and the third leg matches the response.
+        // The third message pairs with the response.
         let fu = t
             .observe(&msg(0xA, 12, GM, true, 0), now)
             .expect("follow-up matches resp");
@@ -335,8 +349,8 @@ mod tests {
         assert_eq!(t.pending_count(), 0);
     }
 
-    /// Sequence IDs are 16-bit and wrap. Without expiry, a Sync whose Follow_Up
-    /// was lost would linger and be falsely completed 65536 messages later.
+    /// Sequence IDs have 16 bits and wrap. Without the limit, a Sync with a lost Follow_Up would stay, and a message
+    /// 65536 later would complete it in error.
     #[test]
     fn unanswered_exchanges_expire() {
         let mut t = FlowTracker::new(Duration::from_secs(10));
@@ -344,19 +358,18 @@ mod tests {
         t.observe(&msg(0x0, 1, GM, true, 0), now);
         assert_eq!(t.pending_count(), 1);
 
-        // A later message drives the expiry sweep.
+        // A later message starts the removal of old entries.
         t.observe(&msg(0x0, 2, GM, true, 0), now + Duration::from_secs(11));
         assert_eq!(t.pending_count(), 1, "only the fresh Sync remains");
 
-        // The stale one must no longer be completable.
+        // The tracker must not complete the old Sync now.
         assert!(
             t.observe(&msg(0x8, 1, GM, true, 0), now + Duration::from_secs(11))
                 .is_none()
         );
     }
 
-    /// An unsolicited Follow_Up (capture started mid-stream) is not an error
-    /// and must not fabricate a correlation.
+    /// A Follow_Up with no Sync (the capture started during a stream) is not an error. It must not make a false pair.
     #[test]
     fn orphan_follow_up_correlates_to_nothing() {
         let mut t = FlowTracker::default();

@@ -1,33 +1,35 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! Best Master Clock election state, and whether the winner is still locked.
+//! The Best Master Clock (BMCA) election in each domain, and if the winner is still locked.
+//!
+//! Why a separate file: the election reading is one of the three diagnostics. diagnostics.rs holds an
+//! `ElectionWatch`; the verdicts contested, unstable and holdover come from it. monitor.rs, report.rs, agent.rs and
+//! bin/ptp-monitor.rs show the winner and the claims.
 
 use crate::flow::PortKey;
 use crate::message::{ClockQuality, MessageType, PtpMessage, Variant};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-/// Announces missed before a master is considered gone (§9.2.6.11 —
-/// `announceReceiptTimeout`, whose default is 3).
+/// The number of Announce intervals without a message before a master is gone (§9.2.6.11,
+/// `announceReceiptTimeout`, default 3). Why: the watch uses the same limit as BMCA.
 const ANNOUNCE_RECEIPT_TIMEOUT: f64 = 3.0;
 
-/// The interval assumed when the advertised one is not usable. Two seconds is
-/// the 1588 default; gPTP announces faster, which only makes the timeout
-/// derived from it more forgiving rather than less.
+/// The Announce interval that the watch uses when the announced interval is not usable: 2 s, the 1588 default.
+/// Why: gPTP sends Announce messages faster. Thus a timeout from this value is longer than necessary, never shorter.
 const DEFAULT_ANNOUNCE_INTERVAL: f64 = 2.0;
 
-/// The band a `logAnnounceInterval` has to fall in to be believed: 2^-5 to
-/// 2^4 seconds, which covers every profile in use here with room either side.
+/// The range in which the watch accepts a `logAnnounceInterval`: 2^-5 s to 2^4 s.
+/// Why: this range holds each profile in use here, with margin on the two sides.
 const SHORTEST_ANNOUNCE_INTERVAL: f64 = 0.031_25;
+/// The top of the accepted range of the Announce interval, in seconds. See `SHORTEST_ANNOUNCE_INTERVAL`.
 const LONGEST_ANNOUNCE_INTERVAL: f64 = 16.0;
 
-/// The advertised announce interval, or the default when it cannot be true.
+/// Gives the announced Announce interval, or the default when the value cannot be true.
 ///
-/// `logMessageInterval` is a signed power of two and nothing on the wire stops
-/// a device sending 127. Taken at face value that is one announce every 5e30
-/// years, and the receipt timeout derived from it means a grandmaster that
-/// died stays elected for the life of the process — the exact failure this
-/// whole module exists to catch, caused by the module itself.
+/// Why: `logMessageInterval` is a signed power of two, and nothing on the wire stops a device that sends 127. That
+/// value is one Announce each 5e30 years. The receipt timeout from it keeps a dead grandmaster elected for the life of
+/// the process. That is the failure this module must find, and the module itself would cause it.
 fn believable_announce_interval(advertised: f64) -> f64 {
     if advertised.is_finite()
         && (SHORTEST_ANNOUNCE_INTERVAL..=LONGEST_ANNOUNCE_INTERVAL).contains(&advertised)
@@ -38,24 +40,28 @@ fn believable_announce_interval(advertised: f64) -> f64 {
     }
 }
 
-/// Elections kept per domain. Enough to see a flapping master; bounded so a
-/// pathological network cannot grow the record without limit.
+/// The number of elections kept for each domain.
+/// Why: it is enough to see a master that changes again and again. The limit stops a bad network from growing the
+/// record with no end.
 const HISTORY_DEPTH: usize = 32;
 
-/// `clockClass` values that mean the master is no longer disciplined by its
-/// reference (§7.6.2.5). This is the transition behind most drift complaints:
-/// nothing on the wire stops, the announcements keep coming, and the time they
-/// carry quietly stops being traceable to anything.
+/// Tells if a `clockClass` value means that the reference no longer controls the master (§7.6.2.5).
+///
+/// Why: this change causes most drift complaints. Nothing on the wire stops, the Announce messages keep coming, and
+/// the time in them is no longer traceable to a reference. The verdict holdover comes from this function.
 pub fn is_holdover(class: u8) -> bool {
     matches!(class, 7 | 14 | 52 | 58 | 187 | 193 | 248)
 }
 
-/// `clockClass` values that mean the master IS disciplined by its reference.
+/// Tells if a `clockClass` value means that the reference controls the master (6 or 13).
+/// Why: a master that was locked and is now in holdover has fallen out of lock.
 pub fn is_locked(class: u8) -> bool {
     matches!(class, 6 | 13)
 }
 
-/// One grandmaster as announced, plus how its quality has moved since.
+/// One grandmaster as its Announce messages give it, and the changes of its quality since then.
+///
+/// Why: the election compares claims, and the report shows the winner's quality and holdover state.
 #[derive(Debug, Clone)]
 pub struct GrandmasterClaim {
     pub identity: [u8; 8],
@@ -64,28 +70,26 @@ pub struct GrandmasterClaim {
     pub priority2: u8,
     pub steps_removed: u16,
     pub time_source: u8,
-    /// The port whose Announce most recently carried this claim.
+    /// The port whose Announce carried this claim last.
     pub announced_by: PortKey,
     pub announce_interval: f64,
     pub first_at: Instant,
     pub last_at: Instant,
-    /// How many times `clockClass` has changed under this identity.
+    /// The number of times that `clockClass` changed under this identity.
     pub class_changes: u64,
-    /// Set the moment the class first says holdover, cleared when it locks
-    /// again. A master that recovers should not keep reading as degraded.
+    /// Set at the time when the class first tells holdover. Cleared when the class tells locked again. A master
+    /// that recovers must not keep its degraded state.
     pub holdover_since: Option<Instant>,
-    /// The best class this identity has ever announced. A master now at 248
-    /// that was at 6 an hour ago is a fault; one that has only ever been at
-    /// 248 is a device without a reference, which is not the same story.
+    /// The best class that this identity ever announced. A master at 248 now that was at 6 an hour ago is a fault. A
+    /// master that was always at 248 is a device with no reference, which is a different problem.
     pub best_class: u8,
 }
 
 impl GrandmasterClaim {
-    /// The BMCA data set comparison (§9.3.4), as the ordering it really is.
+    /// Gives the BMCA data set comparison (§9.3.4) as an order.
     ///
-    /// Lower wins, field by field, and the clock identity is the final
-    /// tiebreak — which is what makes the algorithm deterministic and is why
-    /// two devices with identical settings still converge instead of flapping.
+    /// Why: the lower value wins, field by field. The clock identity decides at the end. Thus the algorithm always
+    /// gives the same result, and two devices with the same settings agree and do not change again and again.
     fn ranking(&self) -> (u8, u8, u8, u16, u8, [u8; 8]) {
         (
             self.priority1,
@@ -97,37 +101,41 @@ impl GrandmasterClaim {
         )
     }
 
+    /// Tells if this claim wins over `other` in BMCA. Why: the election finds the winner with it.
     pub fn wins_over(&self, other: &Self) -> bool {
         self.ranking() < other.ranking()
     }
 
-    /// How long this claim may go unheard before BMCA would drop it.
+    /// Gives the time for which this claim can be silent before BMCA removes it. Why: `expire` uses it.
     fn silence_budget(&self) -> Duration {
         Duration::from_secs_f64(self.announce_interval * ANNOUNCE_RECEIPT_TIMEOUT)
     }
 
+    /// Tells if this claim's class means holdover. Why: the verdict holdover and the report use it.
     pub fn in_holdover(&self) -> bool {
         is_holdover(self.quality.class)
     }
 
-    /// True when this master used to be locked and is not any more.
+    /// Tells if this master was locked before and is not locked now. Why: that is a fault; a device that never had a
+    /// reference is not.
     pub fn has_fallen_out_of_lock(&self) -> bool {
         self.in_holdover() && is_locked(self.best_class)
     }
 }
 
-/// Why the elected master changed.
+/// The reason why the elected master changed. Why: the history and the report show it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
     /// The first master heard in this domain.
     FirstHeard,
-    /// A better data set arrived and BMCA prefers it.
+    /// A better data set came, and BMCA prefers it.
     BetterClock,
-    /// The previous winner stopped announcing and timed out.
+    /// The last winner stopped its Announce messages and timed out.
     MasterLost,
 }
 
 impl Reason {
+    /// Gives the reason as short text. Why: the monitor and the report show it.
     pub fn label(&self) -> &'static str {
         match self {
             Self::FirstHeard => "first heard",
@@ -137,7 +145,7 @@ impl Reason {
     }
 }
 
-/// One recorded change of the elected master.
+/// One recorded change of the elected master. Why: `DomainElection::history` keeps them for the report.
 #[derive(Debug, Clone, Copy)]
 pub struct ElectionChange {
     pub from: Option<[u8; 8]>,
@@ -146,14 +154,13 @@ pub struct ElectionChange {
     pub reason: Reason,
 }
 
-/// The election in one domain of one PTP variant.
+/// The election in one domain of one PTP variant on one NIC.
 ///
-/// A domain is the scope of an election, and the variant is part of it because
-/// a device running PTPv2 and gPTP on one NIC is two logical clocks that may
-/// elect differently. Merged, a perfectly healthy pair of independent
-/// elections reads as one domain that cannot make up its mind.
+/// Why: a domain is the scope of an election. The variant is part of it, because a device that runs PTPv2 and gPTP
+/// on one NIC is two logical clocks that can elect differently. If the two were one, two healthy independent
+/// elections would show as one domain that cannot decide.
 pub struct DomainElection {
-    /// The NIC this election was heard on: two segments on one domain are two elections.
+    /// The NIC that heard this election. Two segments on one domain are two elections.
     pub interface: String,
     pub domain: u8,
     pub variant: Variant,
@@ -165,6 +172,7 @@ pub struct DomainElection {
 }
 
 impl DomainElection {
+    /// Makes an empty election. Why: `ElectionWatch` makes one for each new domain.
     fn new(domain: u8, variant: Variant, at: Instant) -> Self {
         Self {
             interface: String::new(),
@@ -178,27 +186,28 @@ impl DomainElection {
         }
     }
 
-    /// The winning claim, if one is still being heard.
+    /// Gives the winning claim, if the watch still hears it. Why: the summary of bin/ptp-monitor.rs shows the winner.
     pub fn winner(&self) -> Option<&GrandmasterClaim> {
         self.elected.and_then(|identity| self.claims.get(&identity))
     }
 
-    /// More than one master still announcing in this domain.
+    /// Tells if more than one master still sends Announce messages in this domain.
     ///
-    /// BMCA is meant to converge on one. Two live claims is either an election
-    /// still running — which lasts seconds, not minutes — or a network split
-    /// where each half elected its own. Devices on opposite sides are not on
-    /// the same time and cannot exchange audio, which makes this the single
-    /// most useful line in the report when it is true.
+    /// Why: BMCA must agree on one master. Two live claims are an election that still runs (for seconds, not
+    /// minutes), or a network split where each half elected its own master. Devices on the two sides do not have the
+    /// same time and cannot exchange audio. When this is true, it is the most useful line in the report.
     pub fn unresolved(&self) -> bool {
         self.claims.len() > 1
     }
 
-    /// How long the current winner has held the domain.
+    /// Gives the time for which the current winner has held the domain.
+    /// Why: the summary of bin/ptp-monitor.rs shows it.
     pub fn held_for(&self, now: Instant) -> Duration {
         now.saturating_duration_since(self.elected_since)
     }
 
+    /// Adds one Announce to its claim: the quality, the class changes and the holdover state.
+    /// Why: `ElectionWatch::observe_on` calls it for each Announce in this domain. Other messages do nothing here.
     fn observe(&mut self, message: &PtpMessage, at: Instant) {
         let Some(announce) = &message.announce else {
             return;
@@ -226,8 +235,7 @@ impl DomainElection {
         if entry.quality.class != announce.grandmaster_quality.class {
             entry.class_changes += 1;
         }
-        // Lower class is better, and 0 is reserved rather than excellent, so
-        // "best" is the smallest non-zero one ever announced.
+        // A lower class is better, and 0 is reserved (not excellent). Thus "best" is the smallest class that is not 0.
         if announce.grandmaster_quality.class != 0
             && (entry.best_class == 0 || announce.grandmaster_quality.class < entry.best_class)
         {
@@ -251,7 +259,8 @@ impl DomainElection {
         entry.last_at = at;
     }
 
-    /// Drop claims that have gone past their announce receipt timeout.
+    /// Removes the claims that are past their Announce receipt timeout. Returns true when it removed one.
+    /// Why: a silent master must lose the domain.
     fn expire(&mut self, now: Instant) -> bool {
         let before = self.claims.len();
         self.claims.retain(|_, claim| {
@@ -260,7 +269,8 @@ impl DomainElection {
         before != self.claims.len()
     }
 
-    /// Re-run the election and record it if the winner moved.
+    /// Runs the election again, and records it when the winner changed. Why: each message and each sweep can change
+    /// the winner.
     fn settle(&mut self, now: Instant, lost_a_claim: bool) {
         let winner = self
             .claims
@@ -292,25 +302,24 @@ impl DomainElection {
     }
 }
 
-/// Every domain's election, across every variant on the wire, per interface.
+/// The election of each domain, for each variant on the wire and for each NIC.
 ///
-/// Keyed by the NIC as well: a multi-homed host can sit on two PTP networks that
-/// use the same domain number, and each correctly elects its own grandmaster.
-/// Merged, they would read as one election that never resolves.
+/// Why the NIC is part of the key: a host on two networks can be on two PTP networks that use the same domain number.
+/// Each network elects its own grandmaster, and that is correct. If the two were one, they would show as one election
+/// that never agrees.
 #[derive(Default)]
 pub struct ElectionWatch {
     pub domains: HashMap<(String, u8, Variant), DomainElection>,
 }
 
 impl ElectionWatch {
-    /// Feed one message. Only Announce carries an election; everything else
-    /// still drives the expiry sweep, because a master going silent is a
-    /// change that no message announces.
+    /// Feeds one message, with no NIC. Only an Announce carries an election. Each other message still starts the
+    /// sweep, because no message tells that a master went silent. Why: the tests and single-NIC callers use it.
     pub fn observe(&mut self, message: &PtpMessage, at: Instant) {
         self.observe_on(message, "", at);
     }
 
-    /// Feed one message heard on `interface`.
+    /// Feeds one message heard on `interface`. Why: `Diagnostics::observe` calls it for each message.
     pub fn observe_on(&mut self, message: &PtpMessage, interface: &str, at: Instant) {
         if message.message_type == MessageType::Announce {
             self.domains
@@ -325,7 +334,7 @@ impl ElectionWatch {
         self.settle(at);
     }
 
-    /// Re-run every domain's election against the clock.
+    /// Runs the election of each domain again against the clock. Why: silence must also change the winner.
     pub fn settle(&mut self, now: Instant) {
         for election in self.domains.values_mut() {
             let lost = election.expire(now);
@@ -333,12 +342,12 @@ impl ElectionWatch {
         }
     }
 
-    /// The election covering a port, if that port's domain has one (any interface).
+    /// Gives the election of a domain and variant on any NIC. Why: the tests and single-NIC callers use it.
     pub fn domain(&self, domain: u8, variant: Variant) -> Option<&DomainElection> {
         self.domain_on(None, domain, variant)
     }
 
-    /// The election on one interface; `None` takes the domain on any interface.
+    /// Gives the election on one NIC; `None` takes the domain on any NIC. Why: the verdict uses the NIC of the port.
     pub fn domain_on(
         &self,
         interface: Option<&str>,
@@ -354,7 +363,8 @@ impl ElectionWatch {
         }
     }
 
-    /// The claim a given grandmaster identity is making, wherever it is.
+    /// Gives the claim of a grandmaster identity in a domain, on any NIC.
+    /// Why: the holdover verdict (diagnostics.rs) uses it.
     pub fn claim(
         &self,
         domain: u8,
@@ -376,6 +386,7 @@ mod tests {
     const BETTER: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
     const WORSE: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x00, 0x00, 0x01];
 
+    /// Makes an Announce from `announcer` that names `grandmaster`, with the given BMCA values and interval.
     #[allow(clippy::too_many_arguments)]
     fn announce(
         announcer: [u8; 8],
@@ -414,8 +425,8 @@ mod tests {
         assert_eq!(election.history.back().unwrap().reason, Reason::FirstHeard);
     }
 
-    /// The whole point of BMCA: priority1 beats everything below it, so the
-    /// election is decided by configuration and not by who spoke first.
+    /// The purpose of BMCA: priority1 wins over each value below it. Thus the configuration decides the election, not
+    /// the first speaker.
     #[test]
     fn a_lower_priority1_takes_the_domain() {
         let mut watch = ElectionWatch::default();
@@ -432,8 +443,7 @@ mod tests {
         assert_eq!(election.history.back().unwrap().reason, Reason::BetterClock);
     }
 
-    /// The same domain on two NICs is two networks, each with its own leader:
-    /// neither election is contested.
+    /// The same domain on two NICs is two networks, each with its own leader. Neither election is contested.
     #[test]
     fn one_domain_on_two_interfaces_is_two_elections() {
         let mut watch = ElectionWatch::default();
@@ -449,8 +459,8 @@ mod tests {
         assert_eq!(b.elected, Some(BETTER));
     }
 
-    /// Two masters announcing at once is either an election in progress or a
-    /// split network, and the report has to be able to say so.
+    /// Two masters that send Announce messages at the same time are an election in progress or a split network. The
+    /// report must be able to tell that.
     #[test]
     fn two_live_masters_read_as_unresolved() {
         let mut watch = ElectionWatch::default();
@@ -459,17 +469,17 @@ mod tests {
         watch.observe(&announce(BETTER, BETTER, 128, 6, 128, 0, 1), at);
         let election = watch.domain(0, Variant::V2Udp).unwrap();
         assert!(election.unresolved());
-        // Identity is the final tiebreak, and BETTER sorts first.
+        // The identity decides at the end, and BETTER sorts first.
         assert_eq!(election.elected, Some(BETTER));
     }
 
-    /// A master that stops announcing must lose the domain to the runner-up
-    /// after its announce receipt timeout, with the reason recorded.
+    /// A master that stops its Announce messages must lose the domain to the second master after its receipt timeout.
+    /// The watch records the reason.
     #[test]
     fn a_silent_master_times_out_and_hands_over() {
         let mut watch = ElectionWatch::default();
         let start = Instant::now();
-        // logMessageInterval 0 -> 1s announces -> a 3s receipt timeout.
+        // logMessageInterval 0 -> Announce each 1 s -> a receipt timeout of 3 s.
         watch.observe(&announce(BETTER, BETTER, 100, 6, 128, 0, 0), start);
         watch.observe(&announce(WORSE, WORSE, 128, 6, 128, 0, 0), start);
         assert_eq!(
@@ -477,7 +487,7 @@ mod tests {
             Some(BETTER)
         );
 
-        // Only the runner-up keeps announcing.
+        // Only the second master keeps sending Announce messages.
         watch.observe(
             &announce(WORSE, WORSE, 128, 6, 128, 0, 0),
             start + Duration::from_secs(4),
@@ -488,8 +498,8 @@ mod tests {
         assert!(!election.unresolved());
     }
 
-    /// Falling into holdover is the failure that changes nothing visible: the
-    /// announcements keep coming and the time in them stops being traceable.
+    /// Holdover is the failure that changes nothing visible. The Announce messages keep coming, and the time in them
+    /// is no longer traceable.
     #[test]
     fn a_master_falling_into_holdover_is_recorded() {
         let mut watch = ElectionWatch::default();
@@ -512,7 +522,7 @@ mod tests {
         assert_eq!(claim.best_class, 6);
     }
 
-    /// A device that has never had a reference is not a device that lost one.
+    /// A device that never had a reference is not a device that lost one.
     #[test]
     fn a_permanently_free_running_clock_has_not_fallen_out_of_lock() {
         let mut watch = ElectionWatch::default();
@@ -522,8 +532,8 @@ mod tests {
         assert!(!claim.has_fallen_out_of_lock());
     }
 
-    /// Recovery must clear the flag, or a master that came back keeps reading
-    /// as degraded for the rest of the capture.
+    /// Recovery must clear the flag. If not, a master that came back keeps its degraded state to the end of the
+    /// capture.
     #[test]
     fn locking_again_clears_the_holdover_stamp() {
         let mut watch = ElectionWatch::default();
@@ -549,8 +559,7 @@ mod tests {
         );
     }
 
-    /// Two domains are two elections, and a master in one must not win the
-    /// other.
+    /// Two domains are two elections. A master in one domain must not win the other.
     #[test]
     fn domains_elect_separately() {
         let mut watch = ElectionWatch::default();
@@ -567,9 +576,8 @@ mod tests {
         );
     }
 
-    /// A `logAnnounceInterval` of 127 is one announce every 5e30 years. Taken
-    /// at face value the receipt timeout is infinite and a dead grandmaster
-    /// stays elected forever — which is the failure this module is for.
+    /// A `logAnnounceInterval` of 127 is one Announce each 5e30 years. Taken as it is, the receipt timeout is infinite,
+    /// and a dead grandmaster stays elected for ever. This module must find that failure.
     #[test]
     fn an_impossible_announce_interval_falls_back_to_the_default() {
         let mut watch = ElectionWatch::default();
@@ -583,12 +591,12 @@ mod tests {
             DEFAULT_ANNOUNCE_INTERVAL
         );
 
-        // 3 x 2s, so it is gone by 7 seconds of silence.
+        // 3 x 2 s: after 7 s of silence the master is gone.
         watch.settle(start + Duration::from_secs(7));
         assert_eq!(watch.domain(0, Variant::V2Udp).unwrap().elected, None);
     }
 
-    /// A flapping master must not grow the record without bound.
+    /// A master that changes again and again must not grow the record with no limit.
     #[test]
     fn the_change_history_is_bounded() {
         let mut watch = ElectionWatch::default();
@@ -599,7 +607,7 @@ mod tests {
             } else {
                 (WORSE, WORSE)
             };
-            // Each pass is far enough apart that the other master times out.
+            // Each pass is so far from the last that the other master times out.
             watch.observe(
                 &announce(announcer, grandmaster, 128, 6, 128, 0, 0),
                 start + Duration::from_secs(step * 5),

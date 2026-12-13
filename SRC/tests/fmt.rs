@@ -1,14 +1,14 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//
-// THE CRATE STAYS RUSTFMT-CLEAN. Nothing in CI or check.sh runs rustfmt
-// (the root ci.yml verifies nothing on purpose; enforcement is the operator's
-// `cargo test`), so the check lives here, in the suite that does get run.
-// A missing rustfmt is a failure, not a skip: a check that silently passes
-// when it cannot look is the same as no check.
+//! The test that the crate stays rustfmt-clean.
+//!
+//! Why: nothing in CI or check.sh runs rustfmt. The root ci.yml checks nothing on purpose; the operator's
+//! `cargo test` is the enforcement. Thus the check is here, in the suite that runs. A missing rustfmt is a failure,
+//! not a skip: a check that passes when it cannot look is the same as no check.
 
 use std::process::Command;
 
+/// Runs `cargo fmt --check` on this crate, and fails with the diff when the crate is not formatted.
 #[test]
 fn crate_is_rustfmt_clean() {
     let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");

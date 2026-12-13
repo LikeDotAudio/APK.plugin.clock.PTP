@@ -1,32 +1,30 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! The capture, rendered as one JSON object.
+//! The capture as one JSON object.
 //!
-//! `ptp-monitor` is a tool you watch; this is the same run rendered for
-//! something that reads. The machine reporter
-//! (`APK:BareMetal/backend/interfaces_reporter.py`) shells out to
-//! `ptp-monitor --json` and turns this straight into the *Clocks on the Wire*
-//! block of the Interfaces → Clock tab, so the shape here IS the column order
-//! there.
+//! Why a separate file: `ptp-monitor` is a tool that a person watches. This file gives the same run as data for a
+//! program. The machine reporter (`APK:BareMetal/backend/interfaces_reporter.py`) runs `ptp-monitor --json` and puts
+//! the result directly into the *Clocks on the Wire* block of the Interfaces → Clock tab. Thus the shape here IS the
+//! column order there. bin/ptp-monitor.rs calls `snapshot_json`.
 //!
-//! Two things are deliberately reported rather than dropped:
+//! Two values are reported on purpose, not dropped:
 //!
-//! * `listening.problems` — a partial capture is a legitimate result, but only
-//!   if it says which half is missing. "No gPTP clocks" and "could not listen
-//!   for gPTP" must never render the same.
-//! * `counts.udp_blocked` — the conclusion, not just the raw split. Raw
-//!   AF_PACKET capture sits below netfilter and UDP does not, so UDP zero while
-//!   Layer 2 flows is a host firewall, not an empty network.
+//! * `listening.problems`: a partial capture is a correct result, but only if it tells which half is missing.
+//!   "No gPTP clocks" and "could not listen for gPTP" must never show the same.
+//! * `counts.udp_blocked`: the conclusion, not only the raw split. Raw AF_PACKET capture is below netfilter, and UDP
+//!   is not. Thus UDP at zero while Layer 2 traffic flows is a host firewall, not an empty network.
 //!
-//! Hand-rolled rather than serde: this crate carries no serialisation
-//! dependency, and one flat object is not worth acquiring one for.
+//! The JSON is written by hand, not with serde: this crate has no serialization dependency, and one flat object is
+//! not a sufficient reason to add one.
 
 use crate::diagnostics::Diagnostics;
 use crate::message::{ClockQuality, MessageType, format_clock_id, time_source_meaning};
 use crate::monitor::{ClockRecord, ClockTable, Transports};
 use std::time::Instant;
 
-/// What the capture loop counted, split by transport.
+/// The counts of the capture loop, split by transport.
+///
+/// Why: `udp_blocked` needs the UDP and L2 counts. bin/ptp-monitor.rs counts and gives them to `snapshot_json`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Counters {
     pub total: u64,
@@ -35,7 +33,7 @@ pub struct Counters {
     pub l2: u64,
 }
 
-/// JSON string literal, escaped.
+/// Writes a JSON string literal, with escapes. Why: the JSON is written by hand.
 fn s(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
@@ -54,24 +52,24 @@ fn s(raw: &str) -> String {
     out
 }
 
-/// `Some(v)` as a JSON value, `None` as `null` — never as `"-"`.
+/// Writes `Some(v)` as a JSON value, and `None` as `null`, never as `"-"`.
 ///
-/// The dash belongs to the renderer. A consumer that gets `null` knows the
-/// field was never announced; one that gets `"-"` has to guess whether that is
-/// a missing value or a device that literally announced a dash.
+/// Why: the dash is for the display. A consumer that gets `null` knows that no device announced the field. A consumer
+/// that gets `"-"` must guess if the value is missing, or if a device announced a dash.
 fn json_or_null<T: std::fmt::Display>(v: Option<T>) -> String {
     v.map(|v| v.to_string())
         .unwrap_or_else(|| "null".to_string())
 }
 
+/// Writes `Some(text)` as a JSON string, and `None` as `null`. Why: as `json_or_null`, for text.
 fn json_text_or_null(v: Option<&str>) -> String {
     v.map(s).unwrap_or_else(|| "null".to_string())
 }
 
-/// A measurement as a JSON number, or `null` when there was not enough to
-/// measure. Rounded here rather than by the reader, because the reader is a
-/// table and a table cannot round without deciding how many digits mean
-/// something — which is a question about the instrument, not about the layout.
+/// Writes a measurement as a JSON number with `places` decimals, or `null` when there was not enough data.
+///
+/// Why the rounding is here and not in the reader: the reader is a table. A table cannot round without a decision
+/// about how many digits are significant. That is a question about the instrument, not about the layout.
 fn number(value: Option<f64>, places: usize) -> String {
     value
         .filter(|v| v.is_finite())
@@ -79,8 +77,8 @@ fn number(value: Option<f64>, places: usize) -> String {
         .unwrap_or_else(|| "null".to_string())
 }
 
-/// The diagnostics for one clock: what its Sync stream looks like, how far
-/// this host's clock sits from it, and what the fabric added on the way.
+/// Writes the diagnostics of one clock: its Sync stream, the offset of this host's clock from it, and the delay that
+/// the switches added. Why: each clock row has this block.
 fn clock_diagnostics_json(diagnostics: &Diagnostics, record: &ClockRecord) -> String {
     let verdict = diagnostics.verdict_on(&record.key, record.grandmaster, Some(&record.interface));
     let sync = diagnostics.arrival.stream(&record.key, MessageType::Sync);
@@ -126,12 +124,10 @@ fn clock_diagnostics_json(diagnostics: &Diagnostics, record: &ClockRecord) -> St
     )
 }
 
-/// Every domain's election, with the claims behind it.
+/// Writes the election of each domain, with its claims.
 ///
-/// Carried as its own block rather than folded into the clock rows because an
-/// election is a property of a DOMAIN: repeated onto each of the twelve
-/// devices in it, the one fact that two grandmasters are live reads as twelve
-/// separate problems.
+/// Why a separate block, not in the clock rows: an election is a property of a DOMAIN. If each of the twelve devices
+/// in a domain repeated it, the one fact that two grandmasters are live would show as twelve separate problems.
 fn elections_json(diagnostics: &Diagnostics, now: Instant) -> String {
     let mut domains: Vec<_> = diagnostics.election.domains.values().collect();
     domains.sort_by_key(|d| (d.domain, d.variant.label(), d.interface.clone()));
@@ -213,7 +209,9 @@ fn elections_json(diagnostics: &Diagnostics, now: Instant) -> String {
     blocks.join(",")
 }
 
-/// One JSON object describing everything this run saw.
+/// Writes one JSON object that describes all that this run saw.
+///
+/// Why: `ptp-monitor --json` prints it for the machine reporter (see the module comment).
 pub fn snapshot_json(
     table: &ClockTable,
     diagnostics: &Diagnostics,
@@ -229,12 +227,12 @@ pub fn snapshot_json(
         .collect();
     let problems: Vec<String> = transports.problems.iter().map(|p| s(p)).collect();
 
-    // Same conclusion the MQTT agent publishes, drawn the same way.
+    // The same conclusion as the MQTT agent publishes, made the same way.
     let udp_blocked = !transports.udp.is_empty() && counts.udp == 0 && counts.l2 > 0;
 
     let mut clocks: Vec<_> = table.clocks.values().collect();
-    // Grandmasters first, then by identity — the important rows lead, and the
-    // order is stable across runs so a diff of two snapshots means something.
+    // Grandmasters first, then by identity. The important rows come first, and the order is the same in each run.
+    // Thus a diff of two snapshots means something.
     clocks.sort_by_key(|c| (c.steps_removed.unwrap_or(u16::MAX), c.key.label()));
 
     let rows: Vec<String> = clocks
@@ -284,9 +282,8 @@ pub fn snapshot_json(
         })
         .collect();
 
-    // More than one grandmaster in a domain means an unresolved BMCA election
-    // or a split network. Carried as its own list so a reader does not have to
-    // re-derive it by grouping the rows.
+    // More than one grandmaster in a domain means a BMCA election that did not end, or a split network. It is a
+    // separate list, so that a reader does not have to group the rows to find it again.
     let mut conflicts: Vec<String> = table
         .grandmasters_by_segment()
         .into_iter()
@@ -334,6 +331,7 @@ mod tests {
     use crate::monitor::Meta;
     use std::time::Instant;
 
+    /// Makes capture data from a UDP source, now.
     fn meta() -> Meta {
         Meta {
             source: "00:0A:92:01:56:A3".into(),
@@ -344,6 +342,7 @@ mod tests {
         }
     }
 
+    /// Makes an Announce from `clock` that names `gm`, with `steps` stepsRemoved.
     fn announce(clock: [u8; 8], gm: [u8; 8], steps: u16) -> crate::message::PtpMessage {
         let mut p = vec![0u8; 34];
         p[0] = (1 << 4) | 0xB;
@@ -358,8 +357,7 @@ mod tests {
         parse(&p, Variant::V2Ethernet).unwrap()
     }
 
-    /// The reporter parses this with `json.loads`, so it has to be JSON —
-    /// including when there is nothing to report.
+    /// The reporter reads this with `json.loads`. Thus it must be JSON, also when there is nothing to report.
     #[test]
     fn an_empty_capture_is_still_valid_json() {
         let table = ClockTable::default();
@@ -407,8 +405,8 @@ mod tests {
         assert!(out.contains("\"interface\":\"enp5s0f0\""));
     }
 
-    /// A field nobody announced must be `null`, not a dash — the renderer owns
-    /// the dash, the capture owns the truth.
+    /// A field that no device announced must be `null`, not a dash. The display owns the dash; the capture owns the
+    /// true value.
     #[test]
     fn unannounced_fields_are_null() {
         let gm = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
@@ -427,12 +425,12 @@ mod tests {
             &Counters::default(),
             5.0,
         );
-        // No Sync was seen, so there is no sync interval to report.
+        // No Sync came, so there is no Sync interval to report.
         assert!(out.contains("\"sync_interval_s\":null"));
     }
 
-    /// A populated capture, so the diagnostics block is exercised with real
-    /// numbers in it rather than with the nulls an empty one produces.
+    /// Makes a capture with data, so that the test uses the diagnostics block with real numbers, not with the nulls
+    /// of an empty capture.
     fn populated() -> (ClockTable, Diagnostics) {
         let gm = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
         let mut table = ClockTable::default();
@@ -454,10 +452,9 @@ mod tests {
         (table, diagnostics)
     }
 
-    /// The reporter parses this with `json.loads`, and a single `NaN` takes the
-    /// whole Clock tab down rather than one column. Every measurement here is a
-    /// division that has a zero-sample case, so this is not hypothetical: it is
-    /// what an empty capture produces if the guards are removed.
+    /// The reporter reads this with `json.loads`, and one `NaN` stops the full Clock tab, not only one column. Each
+    /// measurement here is a division that can have zero samples. Thus this is a real risk: an empty capture gives it
+    /// if the guards are removed.
     #[test]
     fn no_measurement_ever_renders_as_nan_or_infinity() {
         let (table, diagnostics) = populated();
@@ -489,8 +486,8 @@ mod tests {
         }
     }
 
-    /// The verdict is the one field a dashboard reads without understanding
-    /// PTP, so it has to be present on every row and never blank.
+    /// The verdict is the one field that a dashboard reads without knowledge of PTP. Thus it must be on each row, and
+    /// never empty.
     #[test]
     fn every_clock_row_carries_a_verdict_and_its_meaning() {
         let (table, diagnostics) = populated();
@@ -506,8 +503,8 @@ mod tests {
         assert!(out.contains("\"announce_lost\":0"));
     }
 
-    /// An election is a property of a domain. Repeated onto every clock in it,
-    /// one split network reads as a dozen separate problems.
+    /// An election is a property of a domain. If each clock in it repeated it, one split network would show as many
+    /// separate problems.
     #[test]
     fn the_election_is_reported_once_per_domain_not_once_per_clock() {
         let (table, diagnostics) = populated();
@@ -523,8 +520,8 @@ mod tests {
         assert!(out.contains("\"reason\":\"first heard\""));
     }
 
-    /// The firewall signature has to survive into the JSON, or the tab shows
-    /// "no clocks" for a machine that is simply not being allowed to hear them.
+    /// The firewall conclusion must be in the JSON. If not, the tab shows "no clocks" for a machine that is only not
+    /// allowed to hear them.
     #[test]
     fn udp_blocked_is_concluded_not_left_to_the_reader() {
         let transports = Transports {
@@ -539,7 +536,7 @@ mod tests {
             udp: 0,
             l2: 9,
         };
-        // No UDP socket ever opened: silence on UDP is explained already.
+        // No UDP socket opened. Thus the silence on UDP already has a reason.
         let out = snapshot_json(
             &ClockTable::default(),
             &Diagnostics::default(),

@@ -2,12 +2,14 @@
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
 //! PTPv1 (IEEE 1588-2002) parsing.
 //!
-//! # Why this needs its own parser
+//! Why a separate file: PTPv1 needs its own parser. message.rs reads only PTPv2 and gPTP.
+//! net.rs and monitor.rs call `is_v1` and `parse` for each datagram; bin/ptp-monitor.rs shows the result.
 //!
-//! PTPv1 is not "PTPv2 with an older version number" — the header is a
-//! different shape, and nothing but the transport is shared. It arrives on the
-//! *same* multicast group and the *same* UDP ports as PTPv2, which is exactly
-//! how a v1 device hides on a network someone believes is all v2.
+//! # Why PTPv1 needs its own parser
+//!
+//! PTPv1 is not PTPv2 with an older version number. The header has a different shape. Only the transport is the
+//! same. PTPv1 uses the same multicast group and the same UDP ports as PTPv2. Thus a v1 device can hide on a network
+//! that people think is all v2.
 //!
 //! ```text
 //! PTPv1 header (40 bytes)
@@ -25,18 +27,17 @@
 //!   36..39  reserved
 //! ```
 //!
-//! Two differences matter when reading a mixed capture:
+//! Two differences are important in a mixed capture:
 //!
-//! * **Identity is a 6-byte UUID, not an 8-byte clock identity.** There is no
-//!   `FF:FE` splice; the MAC is simply there. So a v1 and a v2 clock on the
-//!   same physical device look like unrelated identifiers unless you know to
-//!   splice one yourself.
-//! * **`control`, not `messageType`, names the message.** Byte 20 only says
-//!   event-vs-general. Reading byte 20 as if it were v2's messageType — an easy
-//!   mistake given both are "the message type field" — turns every v1 Sync into
-//!   a Delay_Req.
+//! * **The identity is a 6-byte UUID, not an 8-byte clock identity.** There is no `FF:FE` in the middle; the UUID is
+//!   the MAC. Thus a v1 clock and a v2 clock on the same device have identities that look unrelated, unless you add
+//!   the `FF:FE` yourself.
+//! * **`control` (byte 32) names the message, not `messageType` (byte 20).** Byte 20 only tells event or general.
+//!   If you read byte 20 as the v2 messageType, each v1 Sync shows as a Delay_Req.
 
-/// PTPv1 message kinds, from the `control` field at byte 32.
+/// The PTPv1 message kinds, from the `control` field at byte 32.
+///
+/// Why: `control` names the message in v1. The monitor shows the kind and pairs Sync with Follow_Up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V1MessageType {
     Sync,
@@ -48,6 +49,7 @@ pub enum V1MessageType {
 }
 
 impl V1MessageType {
+    /// Reads the kind from the `control` byte. Why: `parse` uses it for byte 32.
     fn from_control(c: u8) -> Self {
         match c {
             0 => Self::Sync,
@@ -59,6 +61,7 @@ impl V1MessageType {
         }
     }
 
+    /// Gives the kind's name as the standard writes it ("Sync", "Delay_Req" …). Why: the monitor's lines show it.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Sync => "Sync",
@@ -71,21 +74,24 @@ impl V1MessageType {
     }
 }
 
-/// A parsed PTPv1 message.
+/// One parsed PTPv1 message.
+///
+/// Why: net.rs gives this to the monitor, which adds the v1 clock to the clock table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct V1Message {
     pub message_type: V1MessageType,
-    /// `_DFLT`, `_ALT1`… — v1's equivalent of a domain, as a name.
+    /// `_DFLT`, `_ALT1` …: the v1 name for a domain.
     pub subdomain: String,
-    /// 6-byte source UUID. This is a MAC address.
+    /// The 6-byte source UUID. This is a MAC address.
     pub source_uuid: [u8; 6],
     pub source_port_id: u16,
     pub sequence_id: u16,
-    /// True for event messages (Sync, Delay_Req), which are timestamped.
+    /// True for event messages (Sync, Delay_Req). The receiver records a time stamp for each event message.
     pub is_event: bool,
     pub flags: u16,
 }
 
+/// The reason why `parse` refuses a payload. Why: the capture skips a payload that is not v1, and a test checks why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum V1ParseError {
     TooShort(usize),
@@ -93,14 +99,14 @@ pub enum V1ParseError {
     NotVersion1(u16),
 }
 
-/// Is this payload PTPv1?
+/// Tells if this payload is PTPv1 (`versionPTP` = 1).
 ///
-/// Checked before v2 parsing when a datagram arrives on the shared ports.
+/// Why: v1 and v2 use the same ports. net.rs checks this before it reads the payload as v2.
 pub fn is_v1(payload: &[u8]) -> bool {
     payload.len() >= 2 && u16::from_be_bytes([payload[0], payload[1]]) == 1
 }
 
-/// Format a v1 source UUID.
+/// Writes a v1 source UUID as `00:0A:92:01:56:A3`. Why: the monitor and the clock table show it.
 pub fn format_uuid(uuid: &[u8; 6]) -> String {
     format!(
         "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
@@ -108,27 +114,23 @@ pub fn format_uuid(uuid: &[u8; 6]) -> String {
     )
 }
 
-/// Splice a v1 UUID into the EUI-64 form a v2 clock identity would use.
+/// Makes the EUI-64 form of a v1 UUID: the MAC with `FF:FE` in the middle, as in a v2 clock identity.
 ///
-/// A device running both stacks presents a 6-byte UUID to v1 and an 8-byte
-/// clock identity to v2, and they look unrelated. Since v2 identities are
-/// conventionally the MAC with `FF:FE` in the middle, converting the v1 UUID
-/// the same way is what lets one physical box be recognised as one clock in
-/// both worlds — the exact problem of running v1 and v2 on one NIC.
+/// Why: a device that runs both stacks gives a 6-byte UUID to v1 and an 8-byte clock identity to v2. The two look
+/// unrelated. A v2 identity is usually the MAC with `FF:FE` in the middle. Thus the same change to the v1 UUID lets
+/// the monitor show one device as one clock in v1 and in v2.
 ///
-/// This is a *convention*, not a guarantee, so callers should treat a match as
-/// strong evidence rather than proof.
+/// This is a convention, not a rule. A caller must use a match as strong evidence, not as proof.
 pub fn uuid_as_clock_identity(uuid: &[u8; 6]) -> [u8; 8] {
     [
         uuid[0], uuid[1], uuid[2], 0xFF, 0xFE, uuid[3], uuid[4], uuid[5],
     ]
 }
 
-/// The numeric domain a v1 subdomain lines up with.
+/// Gives the number of the v2 domain that agrees with a v1 subdomain (`_ALT1` = 1 … `_ALT3` = 3, else 0).
 ///
-/// v1 has no numeric domain — it names its subdomains (`_DFLT`, `_ALT1`…). The
-/// mapping exists only so a v1 row and a v2 row can share a `domain` column and
-/// a `--domain` filter; `subdomain` remains the authoritative identifier.
+/// Why: v1 has no domain number; it gives its subdomains names (`_DFLT`, `_ALT1` …). This map lets a v1 row and a v2
+/// row use one `domain` column and one `--domain` filter. `subdomain` stays the true identifier.
 pub fn subdomain_as_domain(name: &str) -> u8 {
     match name {
         "_ALT1" => 1,
@@ -138,7 +140,10 @@ pub fn subdomain_as_domain(name: &str) -> u8 {
     }
 }
 
-/// Parse a PTPv1 message from the UDP payload.
+/// Reads a PTPv1 message from a UDP payload.
+///
+/// Why: net.rs calls this for each payload that `is_v1` accepts.
+/// Errors: a payload shorter than 40 bytes, or a `versionPTP` that is not 1.
 pub fn parse(payload: &[u8]) -> Result<V1Message, V1ParseError> {
     if payload.len() < 40 {
         return Err(V1ParseError::TooShort(payload.len()));
@@ -148,8 +153,7 @@ pub fn parse(payload: &[u8]) -> Result<V1Message, V1ParseError> {
         return Err(V1ParseError::NotVersion1(version));
     }
 
-    // The subdomain is a fixed 16-byte field padded with NULs; trailing
-    // padding is not part of the name.
+    // The subdomain is a 16-byte field with NULs at the end. The NULs are not part of the name.
     let subdomain = payload[4..20]
         .iter()
         .take_while(|&&b| b != 0)
@@ -162,7 +166,7 @@ pub fn parse(payload: &[u8]) -> Result<V1Message, V1ParseError> {
     source_uuid.copy_from_slice(&payload[22..28]);
 
     Ok(V1Message {
-        // Byte 32 (control), NOT byte 20, names the message.
+        // Byte 32 (control) names the message, NOT byte 20.
         message_type: V1MessageType::from_control(payload[32]),
         subdomain,
         source_uuid,
@@ -177,6 +181,7 @@ pub fn parse(payload: &[u8]) -> Result<V1Message, V1ParseError> {
 mod tests {
     use super::*;
 
+    /// Makes a 44-byte v1 frame with the given control, message type, sequence and subdomain.
     fn v1_frame(control: u8, msg_type: u8, seq: u16, subdomain: &str) -> Vec<u8> {
         let mut p = vec![0u8; 44];
         p[0..2].copy_from_slice(&1u16.to_be_bytes()); // versionPTP = 1
@@ -200,9 +205,8 @@ mod tests {
         assert!(m.is_event);
     }
 
-    /// The trap: byte 20 is event-vs-general, byte 32 names the message. If
-    /// byte 20 were read as v2's messageType, this Sync (msg_type=1) would be
-    /// reported as a Delay_Req.
+    /// The trap: byte 20 tells event or general, and byte 32 names the message. If the parser read byte 20 as the v2
+    /// messageType, this Sync (msg_type=1) would show as a Delay_Req.
     #[test]
     fn control_field_names_the_message_not_byte_20() {
         let sync = parse(&v1_frame(0, 1, 1, "_DFLT")).unwrap();
@@ -221,13 +225,13 @@ mod tests {
         assert_eq!(m.subdomain.len(), 5, "NUL padding must be trimmed");
     }
 
-    /// v1 and v2 share the wire, so version discrimination has to be exact.
+    /// v1 and v2 use the same wire. Thus the version check must be exact.
     #[test]
     fn version_discrimination_is_exact() {
         assert!(is_v1(&v1_frame(0, 1, 1, "_DFLT")));
 
-        // A PTPv2 header: byte 0 is messageType|transportSpecific, byte 1 is
-        // the version. As a big-endian u16 that is nowhere near 1.
+        // A PTPv2 header: byte 0 is messageType|transportSpecific, byte 1 is the version. As a big-endian u16, this
+        // is far from 1.
         let mut v2 = vec![0u8; 40];
         v2[0] = 0x1B; // gPTP Announce
         v2[1] = 0x02;
@@ -235,17 +239,17 @@ mod tests {
         assert_eq!(parse(&v2), Err(V1ParseError::NotVersion1(0x1B02)));
     }
 
-    /// One physical device on both stacks must be recognisable as one clock.
+    /// The monitor must show one device on both stacks as one clock.
     #[test]
     fn v1_uuid_maps_onto_the_v2_clock_identity_convention() {
         let uuid = [0x00, 0x0A, 0x92, 0x01, 0x56, 0xA3];
         let identity = uuid_as_clock_identity(&uuid);
-        // The bench grandmaster, as PTPv2 would name it.
+        // The grandmaster on the test bench, as PTPv2 names it.
         assert_eq!(
             crate::message::format_clock_id(&identity),
             "00:0A:92:FF:FE:01:56:A3"
         );
-        // ...and the round trip holds.
+        // The conversion back gives the same UUID.
         assert_eq!(crate::message::clock_id_to_mac(&identity), Some(uuid));
     }
 

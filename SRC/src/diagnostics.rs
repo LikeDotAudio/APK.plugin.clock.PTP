@@ -1,7 +1,11 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! Clock and synchronization diagnostics — the three measurements that
-//! separate a network that carries audio from one that drops it.
+//! Clock and sync diagnostics: the three readings that tell a network that carries audio from a network that drops
+//! it. This file joins the three watches and gives one verdict for each port.
+//!
+//! Why a separate file: the verdict needs all three watches (arrival.rs, election.rs, offset.rs). Each watch reads
+//! one thing; this file decides what the readings mean together. monitor.rs, agent.rs, report.rs and
+//! bin/ptp-monitor.rs use `Diagnostics` and `Verdict`.
 
 pub mod arrival;
 pub mod election;
@@ -16,56 +20,50 @@ pub use arrival::{ArrivalWatch, Cadence, StreamKey};
 pub use election::{DomainElection, ElectionWatch, GrandmasterClaim};
 pub use offset::{MasterOffset, OffsetWatch, PathDelay};
 
-/// Fraction of a stream that may go missing before it is called lossy.
+/// The part of a stream that can go missing before the verdict is lossy: 1 %.
 ///
-/// One percent. A Sync stream at 8/s losing 1% loses a message every twelve
-/// seconds, which a servo rides through; losing much more than that is where
-/// a slave starts extrapolating and where the drift becomes audible on a
-/// long cable run.
+/// Why: a Sync stream at 8 messages/s that loses 1 % loses one message each 12 s. A servo can ignore that. With much
+/// more loss, a slave starts to extrapolate, and on a long cable run the drift becomes audible.
 const LOSS_LIMIT: f64 = 0.01;
 
-/// Peak arrival swing, as a fraction of the stream's own advertised interval,
-/// above which the spacing is called jittery.
+/// The largest swing of the arrival times, as a part of the stream's own announced interval, before the verdict is
+/// jittery: 20 %.
 ///
-/// Twenty percent. Expressed as a fraction rather than as nanoseconds because
-/// the same absolute swing is nothing at a 1s Announce rate and severe at a
-/// 125ms gPTP Sync rate, and a fixed threshold would be wrong at one end or
-/// the other however it were chosen.
+/// Why: the limit is a part of the interval, not a time in nanoseconds. The same swing is nothing at a 1 s Announce
+/// rate and severe at a 125 ms gPTP Sync rate. A fixed time limit is wrong at one end or the other.
 const VARIATION_LIMIT: f64 = 0.20;
 
-/// Messages needed before any verdict but `Unknown` is given.
+/// The number of messages that must come before a verdict other than `Unknown`.
 ///
-/// A verdict from three packets is a guess wearing a verdict's clothes, and
-/// the whole value of this lane is that a green reading can be trusted.
+/// Why: a verdict from three packets is a guess. The value of this reading is that the user can trust a green verdict.
 const MINIMUM_SAMPLES: u64 = 8;
 
-/// What the diagnostics conclude about one port.
+/// The conclusion of the diagnostics about one port.
 ///
-/// This is a CONCLUSION and it is ordered by how much it should worry the
-/// person reading it — which is not the order the measurements were taken in.
-/// A domain with two grandmasters in it is a worse problem than a jittery
-/// Sync, even though the jitter is the number that moves.
+/// Why: the agent publishes it as `sync_health`, and the monitor shows it. The variants are in the order of how much
+/// they must worry the reader, not in the order of the measurements. A domain with two grandmasters is a worse
+/// problem than a jittery Sync, but the jitter is the value that moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
-    /// Not enough has been heard to say anything.
+    /// Not enough messages came to make a decision.
     Unknown,
-    /// Rate, spacing and loss are all within limits and the master is locked.
+    /// The rate, the spacing and the loss are all in their limits, and the master is locked.
     Stable,
-    /// The spacing is coming apart.
+    /// The spacing of the arrivals is not regular.
     Jittery,
-    /// Messages are going missing.
+    /// Messages go missing.
     Lossy,
-    /// The grandmaster is announcing, but is no longer disciplined by its
-    /// reference.
+    /// The grandmaster sends Announce messages, but its reference no longer controls it.
     Holdover,
     /// The elected grandmaster changed during this capture.
     Unstable,
-    /// More than one grandmaster is live in this domain. Devices on either
-    /// side of the split are not on the same time.
+    /// More than one grandmaster is live in this domain. Devices on the two sides of the split do not have the same
+    /// time.
     Contested,
 }
 
 impl Verdict {
+    /// Gives the verdict as one lower-case word. Why: `sync_health` on the bus and the monitor's table use it.
     pub fn label(&self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
@@ -78,7 +76,8 @@ impl Verdict {
         }
     }
 
-    /// One line saying what this verdict means for audio on this network.
+    /// Gives one line that tells what this verdict means for audio on this network. Why: the monitor and the panel
+    /// show it beside the word.
     pub fn meaning(&self) -> &'static str {
         match self {
             Self::Unknown => "not enough traffic heard to judge",
@@ -92,10 +91,10 @@ impl Verdict {
     }
 }
 
-/// Sums that only ever rise while the ports behind them live.
+/// Sums that only increase while their ports are live.
 ///
-/// Retiring a port takes its share away, so a consumer differencing two of
-/// these must floor the result at zero rather than trust the subtraction.
+/// Why: the agent's counter publisher subtracts two samples. When a port is retired, its part goes out of the sum.
+/// Thus a consumer must set a negative difference to zero, and must not trust the subtraction.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Totals {
     pub sync_lost: u64,
@@ -104,11 +103,10 @@ pub struct Totals {
     pub class_changes: u64,
 }
 
-/// The three watches, fed from one message stream.
+/// The three watches, fed from one stream of messages.
 ///
-/// They are kept together because every verdict needs more than one of them:
-/// a jittery Sync during an election is an election, not a jittery Sync, and
-/// only a reader holding both can say so.
+/// Why: each verdict needs more than one watch. A jittery Sync during an election is an election, not a jittery
+/// Sync. Only a reader that holds both watches can tell.
 #[derive(Default)]
 pub struct Diagnostics {
     pub arrival: ArrivalWatch,
@@ -117,34 +115,34 @@ pub struct Diagnostics {
 }
 
 impl Diagnostics {
+    /// Feeds one message, with its capture data, to the three watches. Why: the capture loop calls it for each message.
     pub fn observe(&mut self, message: &PtpMessage, meta: &Meta) {
         self.arrival.observe(message, meta.at);
         self.offset.observe(message, meta.wall, meta.at);
         self.election.observe_on(message, &meta.interface, meta.at);
     }
 
-    /// Re-run the elections against the clock, with no message to drive it.
+    /// Runs the elections again against the clock, with no message.
     ///
-    /// A master going silent is the one state change that no packet announces,
-    /// so a capture that has fallen quiet still has to be swept or it reports
-    /// the dead master as the current winner forever.
+    /// Why: no packet tells that a master went silent. A capture that became quiet must still be swept. If not, it
+    /// shows the dead master as the winner for ever.
     pub fn settle(&mut self, now: Instant) {
         self.election.settle(now);
     }
 
-    /// Forget every port the caller no longer considers live.
+    /// Removes each port that the caller no longer keeps live. Why: a long capture must not keep a stream for each
+    /// clock that ever came.
     pub fn retain_ports(&mut self, keep: impl Fn(&PortKey) -> bool + Copy) {
         self.arrival.retain_ports(keep);
         self.offset.retain_ports(keep);
     }
 
-    /// The monotonic totals a counter publisher differences between samples.
+    /// Gives the totals that only increase. A counter publisher subtracts two samples of them.
     ///
-    /// Here rather than in the agent because every one of them is a sum over
-    /// structures this module owns, and the two subtleties — that a domain's
-    /// FIRST election is not a re-election, and that a retired port lowers a
-    /// total that is supposed to only rise — are properties of the
-    /// measurement, not of the publisher.
+    /// Why the totals are here and not in the agent: each is a sum over the structures of this module. The two
+    /// special points are properties of the measurement, not of the publisher:
+    /// - The FIRST election in a domain is not a re-election.
+    /// - A retired port makes a total smaller, which a total must not do.
     pub fn totals(&self) -> Totals {
         let mut totals = Totals::default();
         for (key, cadence) in &self.arrival.streams {
@@ -154,9 +152,8 @@ impl Diagnostics {
             }
         }
         for election in self.election.domains.values() {
-            // The first election in a domain is the domain appearing, not a
-            // master being replaced. Counted, it would report a clean network
-            // as having re-elected once per domain at startup.
+            // The first election in a domain is the start of the domain, not a change of master. If the sum counted
+            // it, a clean network would show one re-election for each domain at start.
             totals.reelections += election.changes.saturating_sub(1);
             for claim in election.claims.values() {
                 totals.class_changes += claim.class_changes;
@@ -165,15 +162,18 @@ impl Diagnostics {
         totals
     }
 
-    /// What this port's synchronization looks like, as one word.
+    /// Gives the sync state of this port as one word.
     ///
-    /// Ordered worst-first: the first condition that holds is the answer, so a
-    /// contested domain is never reported as merely jittery.
+    /// Why: the agent and the monitor show one word for each port. The checks go from the worst to the best, and the
+    /// first condition that is true is the answer. Thus a contested domain never shows as only jittery.
     pub fn verdict(&self, key: &PortKey, grandmaster: Option<[u8; 8]>) -> Verdict {
         self.verdict_on(key, grandmaster, None)
     }
 
-    /// The verdict judged against the election on the NIC the port was heard on.
+    /// Gives the verdict against the election on the NIC that heard the port.
+    ///
+    /// Why: two PTP networks on one domain, on two NICs, are not contested. With `interface` = None, it uses the
+    /// domain on any NIC.
     pub fn verdict_on(
         &self,
         key: &PortKey,
@@ -226,6 +226,7 @@ mod tests {
     const GM: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
     const OTHER: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x00, 0x00, 0x01];
 
+    /// Makes capture data at `at`, from a UDP source on port 319.
     fn meta(at: Instant) -> Meta {
         Meta {
             source: "44.44.44.154".into(),
@@ -236,6 +237,7 @@ mod tests {
         }
     }
 
+    /// Makes a Sync from `clock` with sequence `sequence` and a 125 ms interval.
     fn sync(clock: [u8; 8], sequence: u16) -> PtpMessage {
         let mut payload = vec![0u8; 34];
         payload[0] = 0x0;
@@ -248,6 +250,7 @@ mod tests {
         parse(&payload, Variant::V2Udp).unwrap()
     }
 
+    /// Makes an Announce from `clock` that names `grandmaster` with clock class `class`.
     fn announce(clock: [u8; 8], grandmaster: [u8; 8], class: u8) -> PtpMessage {
         let mut payload = vec![0u8; 34];
         payload[0] = 0xB;
@@ -263,6 +266,7 @@ mod tests {
         parse(&payload, Variant::V2Udp).unwrap()
     }
 
+    /// Feeds `count` Syncs from GM, `gap` seconds apart.
     fn steady(diagnostics: &mut Diagnostics, start: Instant, count: u16, gap: f64) {
         for step in 0..count {
             let at = start + Duration::from_secs_f64(gap * f64::from(step));
@@ -270,10 +274,9 @@ mod tests {
         }
     }
 
-    /// A clean Sync stream with an Announce beside it once a second, which is
-    /// the shape a real master emits. Without the Announces the masters time
-    /// out mid-test and every verdict becomes `Unstable` — correctly, which is
-    /// exactly why the fixture has to keep announcing.
+    /// Feeds a clean Sync stream with an Announce once each second, as a real master sends. Without the Announce
+    /// messages, the masters time out during the test and each verdict becomes `Unstable`. That is correct, and it is
+    /// the reason why the fixture must send Announce messages.
     fn steady_announced(
         diagnostics: &mut Diagnostics,
         start: Instant,
@@ -314,7 +317,7 @@ mod tests {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
         let mut at = start;
-        // Every fourth Sync is missing.
+        // Each fourth Sync is missing.
         for step in 0..40u16 {
             if step % 4 != 0 {
                 diagnostics.observe(&sync(GM, step), &meta(at));
@@ -338,8 +341,7 @@ mod tests {
         assert_eq!(diagnostics.verdict(&key, None), Verdict::Jittery);
     }
 
-    /// Holdover outranks jitter: a free-running grandmaster is the diagnosis
-    /// even when the packets are arriving beautifully.
+    /// Holdover is worse than jitter: a free-running grandmaster is the diagnosis, even when the packets arrive well.
     #[test]
     fn holdover_outranks_a_clean_stream() {
         let mut diagnostics = Diagnostics::default();
@@ -348,7 +350,7 @@ mod tests {
         let key = PortKey::of(&sync(GM, 0));
         assert_eq!(diagnostics.verdict(&key, Some(GM)), Verdict::Stable);
 
-        // The same master, still announcing, no longer locked to its reference.
+        // The same master still sends Announce messages, but it is no longer locked to its reference.
         diagnostics.observe(
             &announce(GM, GM, 7),
             &meta(start + Duration::from_secs_f64(5.0)),
@@ -356,8 +358,8 @@ mod tests {
         assert_eq!(diagnostics.verdict(&key, Some(GM)), Verdict::Holdover);
     }
 
-    /// Two grandmasters in one domain outranks everything else: nothing else
-    /// on the list stops two halves of a network exchanging audio.
+    /// Two grandmasters in one domain is worse than each other verdict. Nothing else on the list stops two halves of a
+    /// network from exchanging audio.
     #[test]
     fn a_contested_domain_outranks_every_other_verdict() {
         let mut diagnostics = Diagnostics::default();
@@ -369,8 +371,7 @@ mod tests {
         assert_eq!(diagnostics.verdict(&key, Some(GM)), Verdict::Contested);
     }
 
-    /// A dead master must not stay elected just because nothing is arriving to
-    /// notice. The sweep is what makes silence a state change.
+    /// A dead master must not stay elected only because no message comes. The sweep makes silence a change of state.
     #[test]
     fn settling_expires_a_master_that_stopped_announcing() {
         let mut diagnostics = Diagnostics::default();
@@ -394,8 +395,8 @@ mod tests {
         );
     }
 
-    /// A domain appearing is not a master being replaced. Counted as one, a
-    /// perfectly healthy network reports a re-election per domain at startup.
+    /// The start of a domain is not a change of master. If the sum counted it, a healthy network would show one
+    /// re-election for each domain at start.
     #[test]
     fn the_first_election_in_a_domain_is_not_a_reelection() {
         let mut diagnostics = Diagnostics::default();
@@ -404,7 +405,7 @@ mod tests {
         assert_eq!(diagnostics.totals().reelections, 0);
         assert_eq!(diagnostics.totals().class_changes, 0);
 
-        // The master falls into holdover, then a second one takes the domain.
+        // The master goes into holdover, then a second master takes the domain.
         diagnostics.observe(
             &announce(GM, GM, 248),
             &meta(start + Duration::from_secs_f64(5.0)),
@@ -417,8 +418,8 @@ mod tests {
         assert_eq!(diagnostics.totals().reelections, 1);
     }
 
-    /// A port that goes away must take its measurements with it, or a long
-    /// capture accumulates a stream per clock that ever appeared.
+    /// A port that goes away must take its measurements with it. If not, a long capture keeps a stream for each clock
+    /// that ever came.
     #[test]
     fn retiring_a_port_forgets_its_measurements() {
         let mut diagnostics = Diagnostics::default();
