@@ -1,11 +1,11 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! The capture of all three PTP transports at the same time.
+//! The capture of all three PTP (Precision Time Protocol) transports at the same time.
 //!
-//! Why a separate file: the sockets are one job, apart from the parsers (v1.rs, message.rs) and the capture loop
+//! Why a separate file: the sockets are one job, apart from the parsers (version_1.rs, message.rs) and the capture loop
 //! (monitor.rs). monitor.rs opens a `UdpCapture` for each port and one `L2Capture`.
 //!
-//! PTPv1, PTPv2 and gPTP on one NIC need two different listeners at the same time, because they do not use the same
+//! PTPv1, PTPv2 and gPTP on one NIC (Network Interface Card) need two different listeners at the same time, because they do not use the same
 //! transport:
 //!
 //! | Variant | Transport | Address | Privilege |
@@ -31,7 +31,7 @@
 //! ```
 //!
 //! Each transport opens independently. A failure on one transport is reported, and it does not stop the capture.
-//! When the UDP bind is refused, gPTP alone is a useful and correct partial result, if the report tells so.
+//! When the UDP (User Datagram Protocol) bind is refused, gPTP alone is a useful and correct partial result, if the report tells so.
 
 use crate::message::Variant;
 use std::io;
@@ -53,7 +53,7 @@ pub const PTP_PDELAY_GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 107);
 /// `_ALT1`/`_ALT2`/`_ALT3` subdomains use separate multicast addresses. A listener that joins only the primary group
 /// sees the `_DFLT` subdomain and cannot see the others. From the outside, "no v1 traffic" and "no v1 traffic that we
 /// joined" look the same.
-pub const PTP_V1_ALT_GROUPS: [Ipv4Addr; 3] = [
+pub const PTP_VERSION_1_ALTERNATE_GROUPS: [Ipv4Addr; 3] = [
     Ipv4Addr::new(224, 0, 1, 130),
     Ipv4Addr::new(224, 0, 1, 131),
     Ipv4Addr::new(224, 0, 1, 132),
@@ -75,7 +75,7 @@ pub struct Captured {
     /// The variant as the transport tells it. The parser makes it more exact (a Layer 2 frame with
     /// `transportSpecific` = 1 becomes gPTP).
     pub variant: Variant,
-    /// The source address, as text for the display: an IP for UDP, a MAC for L2.
+    /// The source address, as text for the display: an IP (Internet Protocol) address for UDP, a MAC for Layer 2.
     pub source: String,
     /// The UDP port, or `None` for Layer 2.
     pub port: Option<u16>,
@@ -86,15 +86,15 @@ pub struct Captured {
 /// Gives the text of a capture failure, with the fix.
 ///
 /// Why: a permission error is the usual failure. The user must see the `setcap` command, not only "EPERM".
-pub fn explain_error(e: &io::Error) -> String {
-    match e.raw_os_error() {
+pub fn explain_error(error: &io::Error) -> String {
+    match error.raw_os_error() {
         Some(libc::EPERM) | Some(libc::EACCES) => concat!(
             "permission denied — PTP needs privileged ports (319/320) and raw capture for gPTP.\n",
             "         Grant both once:  sudo setcap cap_net_raw,cap_net_bind_service+eip <binary>\n",
             "         ...or run with sudo."
         )
         .to_string(),
-        _ => e.to_string(),
+        _ => error.to_string(),
     }
 }
 
@@ -120,23 +120,23 @@ pub fn list_interfaces() -> io::Result<Vec<(String, u32, [u8; 6], Ipv4Addr)>> {
             continue;
         }
         let mut mac = [0u8; 6];
-        for (slot, o) in mac.iter_mut().zip(&octets) {
-            *slot = u8::from_str_radix(o, 16).unwrap_or(0);
+        for (slot, octet_text) in mac.iter_mut().zip(&octets) {
+            *slot = u8::from_str_radix(octet_text, 16).unwrap_or(0);
         }
         if mac == [0u8; 6] {
             continue;
         }
         let index = match std::ffi::CString::new(name.clone()) {
-            Ok(c) => unsafe { libc::if_nametoindex(c.as_ptr()) },
+            Ok(interface_name) => unsafe { libc::if_nametoindex(interface_name.as_ptr()) },
             Err(_) => 0,
         };
         if index == 0 {
             continue;
         }
-        let ip = local_ipv4(&name).unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let ip = local_ip_version_4(&name).unwrap_or(Ipv4Addr::UNSPECIFIED);
         out.push((name, index, mac, ip));
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|first, second| first.0.cmp(&second.0));
     Ok(out)
 }
 
@@ -147,37 +147,44 @@ pub fn list_interfaces() -> io::Result<Vec<(String, u32, [u8; 6], Ipv4Addr)>> {
 pub fn list_interfaces() -> io::Result<Vec<(String, u32, [u8; 6], Ipv4Addr)>> {
     let mut out: Vec<(String, u32, [u8; 6], Ipv4Addr)> = if_addrs::get_if_addrs()?
         .into_iter()
-        .filter(|i| !i.is_loopback())
-        .filter_map(|i| match i.ip() {
-            std::net::IpAddr::V4(v4) => Some((i.name.clone(), i.index.unwrap_or(0), [0u8; 6], v4)),
+        .filter(|interface_address| !interface_address.is_loopback())
+        .filter_map(|interface_address| match interface_address.ip() {
+            std::net::IpAddr::V4(v4) => Some((
+                interface_address.name.clone(),
+                interface_address.index.unwrap_or(0),
+                [0u8; 6],
+                v4,
+            )),
             _ => None,
         })
         .collect();
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out.dedup_by(|a, b| a.0 == b.0);
+    out.sort_by(|first, second| first.0.cmp(&second.0));
+    out.dedup_by(|first, second| first.0 == second.0);
     Ok(out)
 }
 
 /// Gives the IPv4 address of a NIC, with `SIOCGIFADDR`. Why: the UDP sockets join the groups on this address.
 #[cfg(target_os = "linux")]
-fn local_ipv4(name: &str) -> Option<Ipv4Addr> {
-    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-    if fd < 0 {
+fn local_ip_version_4(name: &str) -> Option<Ipv4Addr> {
+    let socket_descriptor = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
+    if socket_descriptor < 0 {
         return None;
     }
-    let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
-    for (i, b) in name.bytes().take(15).enumerate() {
-        req.ifr_name[i] = b as libc::c_char;
+    let mut interface_request: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (character_index, character) in name.bytes().take(15).enumerate() {
+        interface_request.ifr_name[character_index] = character as libc::c_char;
     }
-    let rc = unsafe { libc::ioctl(fd, libc::SIOCGIFADDR, &mut req) };
-    let addr = if rc == 0 {
-        let sa = unsafe { &*(&req.ifr_ifru as *const _ as *const libc::sockaddr_in) };
-        Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
+    let return_code =
+        unsafe { libc::ioctl(socket_descriptor, libc::SIOCGIFADDR, &mut interface_request) };
+    let address = if return_code == 0 {
+        let socket_address =
+            unsafe { &*(&interface_request.ifr_ifru as *const _ as *const libc::sockaddr_in) };
+        Some(Ipv4Addr::from(u32::from_be(socket_address.sin_addr.s_addr)))
     } else {
         None
     };
-    unsafe { libc::close(fd) };
-    addr
+    unsafe { libc::close(socket_descriptor) };
+    address
 }
 
 /// A UDP socket bound to one PTP port, in the PTP groups.
@@ -226,7 +233,7 @@ impl UdpCapture {
 
         let groups: Vec<Ipv4Addr> = [PTP_PRIMARY_GROUP, PTP_PDELAY_GROUP]
             .into_iter()
-            .chain(PTP_V1_ALT_GROUPS)
+            .chain(PTP_VERSION_1_ALTERNATE_GROUPS)
             .collect();
         for group in groups {
             // UNSPECIFIED is for a host on one network. The join on each NIC lets a host on two networks also hear
@@ -241,26 +248,26 @@ impl UdpCapture {
         Ok(Self { socket, port })
     }
 
-    /// Receives one datagram. Gives `Ok(None)` on a timeout (200 ms). Why: the capture loop polls each socket in turn.
-    pub fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Captured>> {
-        match recv_with_interface(&self.socket, buf) {
-            Ok((n, from, interface)) => Ok(Some(Captured {
-                payload: buf[..n].to_vec(),
+    /// Receives one datagram. Gives `Ok(None)` on a timeout (200 milliseconds). Why: the capture loop polls each socket in turn.
+    pub fn receive(&self, buffer: &mut [u8]) -> io::Result<Option<Captured>> {
+        match receive_with_interface(&self.socket, buffer) {
+            Ok((byte_count, from, interface)) => Ok(Some(Captured {
+                payload: buffer[..byte_count].to_vec(),
                 // The parser makes this more exact: it finds v1 from the payload.
                 variant: Variant::V2Udp,
                 source: from.to_string(),
                 port: Some(self.port),
                 interface: interface.unwrap_or_else(|| "udp".to_string()),
             })),
-            Err(ref e)
+            Err(ref error)
                 if matches!(
-                    e.kind(),
+                    error.kind(),
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
                 Ok(None)
             }
-            Err(e) => Err(e),
+            Err(error) => Err(error),
         }
     }
 }
@@ -268,37 +275,43 @@ impl UdpCapture {
 /// Receives with `recvmsg` and IP_PKTINFO: the datagram, its sender and the NIC on which it came.
 /// Why: see the IP_PKTINFO comment in `UdpCapture::open`.
 #[cfg(target_os = "linux")]
-fn recv_with_interface(
+fn receive_with_interface(
     socket: &UdpSocket,
-    buf: &mut [u8],
+    buffer: &mut [u8],
 ) -> io::Result<(usize, Ipv4Addr, Option<String>)> {
     use std::os::fd::AsRawFd;
     let mut from: libc::sockaddr_in = unsafe { std::mem::zeroed() };
-    let mut iov = libc::iovec {
-        iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-        iov_len: buf.len(),
+    let mut input_output_vector = libc::iovec {
+        iov_base: buffer.as_mut_ptr() as *mut libc::c_void,
+        iov_len: buffer.len(),
     };
     let mut control = [0u8; 128];
-    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-    msg.msg_name = &mut from as *mut _ as *mut libc::c_void;
-    msg.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = control.len() as _;
-    let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, 0) };
-    if n < 0 {
+    let mut message_header: libc::msghdr = unsafe { std::mem::zeroed() };
+    message_header.msg_name = &mut from as *mut _ as *mut libc::c_void;
+    message_header.msg_namelen = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    message_header.msg_iov = &mut input_output_vector;
+    message_header.msg_iovlen = 1;
+    message_header.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+    message_header.msg_controllen = control.len() as _;
+    let byte_count = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message_header, 0) };
+    if byte_count < 0 {
         return Err(io::Error::last_os_error());
     }
     let mut interface = None;
     unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::IPPROTO_IP && (*cmsg).cmsg_type == libc::IP_PKTINFO {
-                let info = &*(libc::CMSG_DATA(cmsg) as *const libc::in_pktinfo);
+        let mut control_message = libc::CMSG_FIRSTHDR(&message_header);
+        while !control_message.is_null() {
+            if (*control_message).cmsg_level == libc::IPPROTO_IP
+                && (*control_message).cmsg_type == libc::IP_PKTINFO
+            {
+                let packet_information =
+                    &*(libc::CMSG_DATA(control_message) as *const libc::in_pktinfo);
                 let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
-                if !libc::if_indextoname(info.ipi_ifindex as libc::c_uint, name.as_mut_ptr())
-                    .is_null()
+                if !libc::if_indextoname(
+                    packet_information.ipi_ifindex as libc::c_uint,
+                    name.as_mut_ptr(),
+                )
+                .is_null()
                 {
                     interface = Some(
                         std::ffi::CStr::from_ptr(name.as_ptr())
@@ -307,11 +320,11 @@ fn recv_with_interface(
                     );
                 }
             }
-            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            control_message = libc::CMSG_NXTHDR(&message_header, control_message);
         }
     }
     Ok((
-        n as usize,
+        byte_count as usize,
         Ipv4Addr::from(u32::from_be(from.sin_addr.s_addr)),
         interface,
     ))
@@ -319,16 +332,16 @@ fn recv_with_interface(
 
 /// Receives a datagram on Windows and macOS. The NIC is not known (`None`). Why: there is no IP_PKTINFO path here.
 #[cfg(not(target_os = "linux"))]
-fn recv_with_interface(
+fn receive_with_interface(
     socket: &UdpSocket,
-    buf: &mut [u8],
+    buffer: &mut [u8],
 ) -> io::Result<(usize, Ipv4Addr, Option<String>)> {
-    let (n, from) = socket.recv_from(buf)?;
+    let (byte_count, from) = socket.recv_from(buffer)?;
     let ip = match from.ip() {
         std::net::IpAddr::V4(v4) => v4,
         _ => Ipv4Addr::UNSPECIFIED,
     };
-    Ok((n, ip, None))
+    Ok((byte_count, ip, None))
 }
 
 /// The raw Layer 2 capture of PTP over Ethernet and gPTP.
@@ -338,7 +351,7 @@ fn recv_with_interface(
 /// Two users are not yet three. Thus the shared abstraction is not made yet (see this crate's README).
 #[cfg(target_os = "linux")]
 pub struct L2Capture {
-    fd: i32,
+    socket_descriptor: i32,
 }
 
 /// Raw Ethernet capture is on Linux only (AF_PACKET). On other OSs it never opens, and the capture loop tells why:
@@ -356,10 +369,10 @@ impl L2Capture {
         ))
     }
 
-    /// Never receives. Why: the capture loop calls the same API on each OS.
-    pub fn recv(
+    /// Never receives. Why: the capture loop calls the same API (Application Programming Interface) on each OS (Operating System).
+    pub fn receive(
         &self,
-        _buf: &mut [u8],
+        _buffer: &mut [u8],
         _name_of: &dyn Fn(u32) -> String,
     ) -> io::Result<Option<Captured>> {
         Ok(None)
@@ -370,7 +383,7 @@ impl L2Capture {
 impl Drop for L2Capture {
     /// Closes the raw socket. Why: the file descriptor must not leak when the capture stops.
     fn drop(&mut self) {
-        unsafe { libc::close(self.fd) };
+        unsafe { libc::close(self.socket_descriptor) };
     }
 }
 
@@ -380,52 +393,52 @@ impl L2Capture {
     ///
     /// Why: the capture loop calls it one time. Errors: the socket fails without `CAP_NET_RAW`.
     pub fn open(interfaces: &[(String, u32, [u8; 6], Ipv4Addr)]) -> io::Result<Self> {
-        let proto = (ETHERTYPE_PTP).to_be() as i32;
-        let fd = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, proto) };
-        if fd < 0 {
+        let protocol = (ETHERTYPE_PTP).to_be() as i32;
+        let socket_descriptor = unsafe { libc::socket(libc::AF_PACKET, libc::SOCK_RAW, protocol) };
+        if socket_descriptor < 0 {
             return Err(io::Error::last_os_error());
         }
-        let cap = L2Capture { fd };
+        let capture = L2Capture { socket_descriptor };
 
-        let tv = libc::timeval {
+        let receive_timeout = libc::timeval {
             tv_sec: 0,
             tv_usec: 200_000,
         };
         unsafe {
             libc::setsockopt(
-                fd,
+                socket_descriptor,
                 libc::SOL_SOCKET,
                 libc::SO_RCVTIMEO,
-                &tv as *const _ as *const libc::c_void,
+                &receive_timeout as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             );
         }
 
         for (_, index, _, _) in interfaces {
             for mac in [MAC_PTP_PRIMARY, MAC_PTP_PEER_DELAY] {
-                let _ = cap.join_group(*index, mac);
+                let _ = capture.join_group(*index, mac);
             }
         }
-        Ok(cap)
+        Ok(capture)
     }
 
     /// Joins one multicast MAC on one NIC. Why: the NIC must pass the PTP frames without promiscuous mode.
-    fn join_group(&self, if_index: u32, mac: [u8; 6]) -> io::Result<()> {
-        let mut mreq: libc::packet_mreq = unsafe { std::mem::zeroed() };
-        mreq.mr_ifindex = if_index as i32;
-        mreq.mr_type = libc::PACKET_MR_MULTICAST as u16;
-        mreq.mr_alen = 6;
-        mreq.mr_address[..6].copy_from_slice(&mac);
-        let rc = unsafe {
+    fn join_group(&self, interface_index: u32, mac: [u8; 6]) -> io::Result<()> {
+        let mut membership_request: libc::packet_mreq = unsafe { std::mem::zeroed() };
+        membership_request.mr_ifindex = interface_index as i32;
+        membership_request.mr_type = libc::PACKET_MR_MULTICAST as u16;
+        membership_request.mr_alen = 6;
+        membership_request.mr_address[..6].copy_from_slice(&mac);
+        let return_code = unsafe {
             libc::setsockopt(
-                self.fd,
+                self.socket_descriptor,
                 libc::SOL_PACKET,
                 libc::PACKET_ADD_MEMBERSHIP,
-                &mreq as *const _ as *const libc::c_void,
+                &membership_request as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::packet_mreq>() as libc::socklen_t,
             )
         };
-        if rc < 0 {
+        if return_code < 0 {
             return Err(io::Error::last_os_error());
         }
         Ok(())
@@ -433,37 +446,37 @@ impl L2Capture {
 
     /// Receives one frame and removes the Ethernet header (and a VLAN tag). Gives `Ok(None)` on a timeout or on a
     /// frame that is not PTP. Why: the capture loop polls it with the UDP sockets.
-    pub fn recv(
+    pub fn receive(
         &self,
-        buf: &mut [u8],
+        buffer: &mut [u8],
         name_of: &dyn Fn(u32) -> String,
     ) -> io::Result<Option<Captured>> {
-        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
-        let mut addr_len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
-        let n = unsafe {
+        let mut address: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        let mut address_length = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        let byte_count = unsafe {
             libc::recvfrom(
-                self.fd,
-                buf.as_mut_ptr() as *mut libc::c_void,
-                buf.len(),
+                self.socket_descriptor,
+                buffer.as_mut_ptr() as *mut libc::c_void,
+                buffer.len(),
                 0,
-                &mut addr as *mut _ as *mut libc::sockaddr,
-                &mut addr_len,
+                &mut address as *mut _ as *mut libc::sockaddr,
+                &mut address_length,
             )
         };
-        if n < 0 {
-            let e = io::Error::last_os_error();
-            return match e.raw_os_error() {
+        if byte_count < 0 {
+            let error = io::Error::last_os_error();
+            return match error.raw_os_error() {
                 Some(libc::EAGAIN) | Some(libc::EINTR) => Ok(None),
-                _ => Err(e),
+                _ => Err(error),
             };
         }
-        let frame = &buf[..n as usize];
-        let Some((payload, dst_mac, src_mac)) = strip_ethernet(frame) else {
+        let frame = &buffer[..byte_count as usize];
+        let Some((payload, destination_mac, source_mac)) = strip_ethernet(frame) else {
             return Ok(None);
         };
 
         // The destination MAC is the first sign of the variant. The parser corrects it from transportSpecific.
-        let variant = if dst_mac == MAC_PTP_PEER_DELAY {
+        let variant = if destination_mac == MAC_PTP_PEER_DELAY {
             Variant::Gptp
         } else {
             Variant::V2Ethernet
@@ -472,9 +485,9 @@ impl L2Capture {
         Ok(Some(Captured {
             payload: payload.to_vec(),
             variant,
-            source: crate::v1::format_uuid(&src_mac),
+            source: crate::version_1::format_uuid(&source_mac),
             port: None,
-            interface: name_of(addr.sll_ifindex as u32),
+            interface: name_of(address.sll_ifindex as u32),
         }))
     }
 }
@@ -488,10 +501,10 @@ pub fn strip_ethernet(frame: &[u8]) -> Option<(&[u8], [u8; 6], [u8; 6])> {
     if frame.len() < 14 {
         return None;
     }
-    let mut dst = [0u8; 6];
-    let mut src = [0u8; 6];
-    dst.copy_from_slice(&frame[0..6]);
-    src.copy_from_slice(&frame[6..12]);
+    let mut destination = [0u8; 6];
+    let mut source = [0u8; 6];
+    destination.copy_from_slice(&frame[0..6]);
+    source.copy_from_slice(&frame[6..12]);
 
     let mut offset = 12;
     let mut ethertype = u16::from_be_bytes([frame[offset], frame[offset + 1]]);
@@ -506,7 +519,7 @@ pub fn strip_ethernet(frame: &[u8]) -> Option<(&[u8], [u8; 6], [u8; 6])> {
     if ethertype != ETHERTYPE_PTP {
         return None;
     }
-    Some((&frame[offset..], dst, src))
+    Some((&frame[offset..], destination, source))
 }
 
 #[cfg(test)]
@@ -514,50 +527,50 @@ mod tests {
     use super::*;
 
     /// Makes a PTP frame to `dst`, with or without a VLAN tag.
-    fn l2_frame(dst: [u8; 6], tagged: bool) -> Vec<u8> {
-        let mut f = Vec::new();
-        f.extend_from_slice(&dst);
-        f.extend_from_slice(&[0x00, 0x0A, 0x92, 0x01, 0x56, 0xA3]);
+    fn layer_2_frame(destination: [u8; 6], tagged: bool) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&destination);
+        frame.extend_from_slice(&[0x00, 0x0A, 0x92, 0x01, 0x56, 0xA3]);
         if tagged {
-            f.extend_from_slice(&[0x81, 0x00, 0xE0, 0x02]); // PCP 7, VLAN 2
+            frame.extend_from_slice(&[0x81, 0x00, 0xE0, 0x02]); // PCP 7, VLAN 2
         }
-        f.extend_from_slice(&ETHERTYPE_PTP.to_be_bytes());
-        f.extend_from_slice(&[0x10, 0x02, 0x00, 0x2C]); // gPTP Sync header start
-        f
+        frame.extend_from_slice(&ETHERTYPE_PTP.to_be_bytes());
+        frame.extend_from_slice(&[0x10, 0x02, 0x00, 0x2C]); // gPTP Sync header start
+        frame
     }
 
     #[test]
     fn strips_untagged_and_tagged_frames_identically() {
-        let untagged_frame = l2_frame(MAC_PTP_PEER_DELAY, false);
-        let tagged_frame = l2_frame(MAC_PTP_PEER_DELAY, true);
-        let (plain, dst, src) = strip_ethernet(&untagged_frame).unwrap();
-        let (tagged, dst2, _) = strip_ethernet(&tagged_frame).unwrap();
+        let untagged_frame = layer_2_frame(MAC_PTP_PEER_DELAY, false);
+        let tagged_frame = layer_2_frame(MAC_PTP_PEER_DELAY, true);
+        let (plain, destination, source) = strip_ethernet(&untagged_frame).unwrap();
+        let (tagged, second_destination, _) = strip_ethernet(&tagged_frame).unwrap();
         assert_eq!(plain, tagged, "the VLAN tag must not shift the payload");
-        assert_eq!(dst, MAC_PTP_PEER_DELAY);
-        assert_eq!(dst2, MAC_PTP_PEER_DELAY);
-        assert_eq!(format_uuid_local(&src), "00:0A:92:01:56:A3");
+        assert_eq!(destination, MAC_PTP_PEER_DELAY);
+        assert_eq!(second_destination, MAC_PTP_PEER_DELAY);
+        assert_eq!(format_uuid_local(&source), "00:0A:92:01:56:A3");
     }
 
-    /// Writes a MAC as text, with the v1 UUID format.
-    fn format_uuid_local(m: &[u8; 6]) -> String {
-        crate::v1::format_uuid(m)
+    /// Writes a MAC as text, with the PTP version 1 UUID (Universally Unique Identifier) format.
+    fn format_uuid_local(mac: &[u8; 6]) -> String {
+        crate::version_1::format_uuid(mac)
     }
 
-    /// The two L2 destination MACs separate gPTP from plain 1588 over Ethernet before the parser reads the payload.
+    /// The two Layer 2 destination MACs separate gPTP from plain 1588 over Ethernet before the parser reads the payload.
     #[test]
-    fn destination_mac_separates_gptp_from_l2_ptpv2() {
+    fn destination_mac_separates_gptp_from_layer_2_ptpv2() {
         assert_ne!(MAC_PTP_PRIMARY, MAC_PTP_PEER_DELAY);
-        let frame = l2_frame(MAC_PTP_PRIMARY, false);
-        let (_, dst, _) = strip_ethernet(&frame).unwrap();
-        assert_eq!(dst, MAC_PTP_PRIMARY);
+        let frame = layer_2_frame(MAC_PTP_PRIMARY, false);
+        let (_, destination, _) = strip_ethernet(&frame).unwrap();
+        assert_eq!(destination, MAC_PTP_PRIMARY);
     }
 
     #[test]
     fn non_ptp_ethertypes_are_rejected() {
-        let mut f = l2_frame(MAC_PTP_PEER_DELAY, false);
-        f[12] = 0x08; // IPv4
-        f[13] = 0x00;
-        assert!(strip_ethernet(&f).is_none());
+        let mut frame = layer_2_frame(MAC_PTP_PEER_DELAY, false);
+        frame[12] = 0x08; // IPv4
+        frame[13] = 0x00;
+        assert!(strip_ethernet(&frame).is_none());
         assert!(strip_ethernet(&[0u8; 8]).is_none());
     }
 
@@ -565,8 +578,8 @@ mod tests {
     /// capture is refused.
     #[test]
     fn interfaces_enumerate_unprivileged() {
-        let ifaces = list_interfaces().expect("read /sys/class/net");
-        for (name, index, mac, _) in &ifaces {
+        let interfaces = list_interfaces().expect("read /sys/class/net");
+        for (name, index, mac, _) in &interfaces {
             assert_ne!(*index, 0);
             assert_ne!(*mac, [0u8; 6]);
             assert!(name != "lo");
@@ -576,11 +589,11 @@ mod tests {
     /// The PTPv1 subdomains other than `_DFLT` use their own multicast addresses. If the socket joins only the primary
     /// group, `_ALT1`-`_ALT3` are not visible, and that looks the same as no such traffic.
     #[test]
-    fn v1_alternate_subdomain_groups_are_joined() {
-        assert_eq!(PTP_V1_ALT_GROUPS.len(), 3);
-        for g in PTP_V1_ALT_GROUPS {
-            assert!(g.is_multicast());
-            assert_ne!(g, PTP_PRIMARY_GROUP);
+    fn version_1_alternate_subdomain_groups_are_joined() {
+        assert_eq!(PTP_VERSION_1_ALTERNATE_GROUPS.len(), 3);
+        for group in PTP_VERSION_1_ALTERNATE_GROUPS {
+            assert!(group.is_multicast());
+            assert_ne!(group, PTP_PRIMARY_GROUP);
         }
     }
 

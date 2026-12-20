@@ -26,7 +26,7 @@ That build also compiles on Windows and macOS (interface list from `if-addrs`; r
 ## What it does
 
 - It listens on UDP 319/320 and on raw Ethernet at the same time (`src/net.rs`).
-- It decodes PTPv1 (`src/v1.rs`), and PTPv2 and gPTP (`src/message.rs`, the shared `apkaudio_ravenna::ptp` reader).
+- It decodes PTPv1 (`src/version_1.rs`), and PTPv2 and gPTP (`src/message.rs`, the shared `apkaudio_ravenna::ptp` reader).
 - It pairs the messages into their exchanges: Sync ↔ Follow_Up, Delay_Req ↔ Delay_Resp, the peer-delay exchange
   (`src/flow.rs`).
 - It makes three diagnostics: the offset from the master, the arrival jitter and the BMCA election
@@ -143,7 +143,7 @@ them.
 |---|---|
 | `SRC/src/lib.rs` | The crate root: the modules and the features |
 | `SRC/src/message.rs` | The path to the PTPv2 / gPTP parser (`apkaudio_ravenna::ptp`) |
-| `SRC/src/v1.rs` | The PTPv1 parser |
+| `SRC/src/version_1.rs` | The PTPv1 parser |
 | `SRC/src/net.rs` | The sockets: UDP 319/320 with the NIC of each datagram, and raw Ethernet (Linux) |
 | `SRC/src/flow.rs` | The pairing of messages into exchanges |
 | `SRC/src/monitor.rs` | The capture loop that the agent, `ptp-monitor` and the Tap share |

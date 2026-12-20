@@ -19,7 +19,7 @@ The tests check these items. None of them needs a network, a broker or a privile
 
 | File | What it checks |
 |---|---|
-| `src/v1.rs` | The PTPv1 parser: `control` (byte 32) names the message, not byte 20. The subdomain padding is removed. The version check is exact. The v1 UUID maps to the v2 clock identity. Short payloads are refused. |
+| `src/version_1.rs` | The PTPv1 parser: `control` (byte 32) names the message, not byte 20. The subdomain padding is removed. The version check is exact. The v1 UUID maps to the v2 clock identity. Short payloads are refused. |
 | `src/flow.rs` | The pairing: Sync ↔ Follow_Up, Delay_Req ↔ Delay_Resp, the peer-delay exchange. The same sequence from two clocks, or in two domains, does not pair. A one-step Sync does not wait. Open exchanges expire. |
 | `src/net.rs` | The Ethernet header with and without a VLAN tag. The destination MAC separates gPTP. Other EtherTypes are refused. The NIC list works without privileges. The PTPv1 subdomain groups. The permission error names both capabilities. |
 | `src/monitor.rs` | A pass with no packet still gives the pulse. v1 and v2 from the same socket are told apart. |

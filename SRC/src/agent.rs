@@ -196,7 +196,11 @@ pub fn run_listen_agent(mqtt_host: &str, mqtt_port: u16) {
         format!(
             "{} UDP port(s), L2 {}",
             transports.udp.len(),
-            if transports.l2.is_some() { "yes" } else { "no" }
+            if transports.layer_2.is_some() {
+                "yes"
+            } else {
+                "no"
+            }
         )
     } else {
         transports.problems.join(" | ")

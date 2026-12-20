@@ -8,7 +8,7 @@
 
 use std::process::Command;
 
-/// Runs `cargo fmt --check` on this crate, and fails with the diff when the crate is not formatted.
+/// Runs `cargo fmt --check` on this crate, and fails with the difference when the crate is not formatted.
 #[test]
 fn crate_is_rustfmt_clean() {
     let manifest = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");

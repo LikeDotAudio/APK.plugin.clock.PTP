@@ -1,13 +1,13 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! `ptp-monitor`: watch the PTP traffic live, as it comes.
+//! `ptp-monitor`: watch the PTP (Precision Time Protocol) traffic live, as it comes.
 //!
-//! Why: a person needs to see the packets and the clocks on a NIC, without a broker. This is the hand tool beside the
+//! Why: a person needs to see the packets and the clocks on a NIC (Network Interface Card), without a broker. This is the hand tool beside the
 //! agent (README "`ptp-monitor`"). It uses the same capture loop (monitor.rs) as the agent, so that the two see the
 //! same stream. The live tail and its summary are one tool, so they stay in one file.
 //!
 //! The tool shows each PTP message on the NIC with its partner in the exchange. A Sync comes, then its Follow_Up
-//! shows linked to it, with the measured gap. A Pdelay_Req comes, then its Resp and its Resp_Follow_Up. The tool
+//! shows linked to it, with the measured gap. A Pdelay_Req comes, then its response (Pdelay_Resp) and its Pdelay_Resp_Follow_Up. The tool
 //! decodes all three kinds (PTPv1, PTPv2 and gPTP) from the same stream.
 //!
 //! ```text
@@ -15,7 +15,7 @@
 //! sudo ./ptp-monitor --summary       # clock table, refreshed periodically
 //! sudo ./ptp-monitor --seconds 30    # stop after 30s and print the summary
 //! sudo ./ptp-monitor --domain 0      # only this PTP domain
-//! sudo ./ptp-monitor --json --seconds 6   # one JSON object, nothing else
+//! sudo ./ptp-monitor --json --seconds 6   # one JSON (JavaScript Object Notation) object, nothing else
 //! ```
 //!
 //! `--json` gives the same capture as data. It prints [`apkaudio_ptp::report::snapshot_json`] on stdout and each line
@@ -36,12 +36,13 @@ use std::time::{Duration, Instant};
 /// Reads the arguments, opens the transports, runs the capture until Ctrl-C or `--seconds`, then prints the summary
 /// or the JSON. Why: the entry point of the tool. Exit code 1 when no transport opens.
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let json_only = args.iter().any(|a| a == "--json");
+    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let json_only = arguments.iter().any(|argument| argument == "--json");
     // --json includes --summary: the tail of each packet has no place in a document.
-    let summary_only = json_only || args.iter().any(|a| a == "--summary");
-    let seconds = arg_value(&args, "--seconds").and_then(|v| v.parse::<u64>().ok());
-    let domain_filter = arg_value(&args, "--domain").and_then(|v| v.parse::<u8>().ok());
+    let summary_only = json_only || arguments.iter().any(|argument| argument == "--summary");
+    let seconds = argument_value(&arguments, "--seconds").and_then(|text| text.parse::<u64>().ok());
+    let domain_filter =
+        argument_value(&arguments, "--domain").and_then(|text| text.parse::<u8>().ok());
 
     // Under --json, stdout carries only the document. Thus each line for a person goes to stderr. A caller that
     // redirects stdout still sees the warnings. A caller that parses it never has to remove a banner.
@@ -80,18 +81,22 @@ fn main() {
         std::process::exit(1);
     }
 
-    let ifaces: Vec<&str> = transports
+    let interface_names: Vec<&str> = transports
         .interfaces
         .iter()
-        .map(|(n, _, _, _)| n.as_str())
+        .map(|(interface_name, _, _, _)| interface_name.as_str())
         .collect();
     say!(
-        "\n👂 listening: {} UDP port(s), L2 {} — interfaces {ifaces:?}",
+        "\n👂 listening: {} UDP port(s), L2 {} — interfaces {interface_names:?}",
         transports.udp.len(),
-        if transports.l2.is_some() { "yes" } else { "NO" }
+        if transports.layer_2.is_some() {
+            "yes"
+        } else {
+            "NO"
+        }
     );
-    if let Some(d) = domain_filter {
-        say!("   filtered to domain {d}");
+    if let Some(domain) = domain_filter {
+        say!("   filtered to domain {domain}");
     }
     say!("");
 
@@ -99,7 +104,7 @@ fn main() {
     unsafe { install_sigint(|| stop.store(true, Ordering::SeqCst)) };
 
     let started = Instant::now();
-    let deadline = seconds.map(|s| started + Duration::from_secs(s));
+    let deadline = seconds.map(|limit| started + Duration::from_secs(limit));
 
     let mut tracker = FlowTracker::default();
     let mut table = ClockTable::default();
@@ -107,40 +112,40 @@ fn main() {
     let mut total = 0u64;
     let mut undecodable = 0u64;
     // Split by transport. "The UDP sockets opened, but received nothing while Layer 2 works" is not an empty network.
-    // It is the sign of a host firewall, because raw AF_PACKET capture is BELOW netfilter and UDP is not. Found on
-    // this bench: ufw with a default INPUT DROP removed each PTPv1/PTPv2 packet, and nothing told it, while gPTP came.
+    // It is the sign of a host firewall, because raw AF_PACKET capture is BELOW netfilter and UDP (User Datagram Protocol) is not. Found on
+    // this bench: the uncomplicated firewall (`ufw`) with a default INPUT DROP removed each PTPv1/PTPv2 packet, and nothing told it, while gPTP came.
     let mut udp_seen = 0u64;
-    let mut l2_seen = 0u64;
+    let mut layer_2_seen = 0u64;
     let mut last_summary = Instant::now();
 
     apkaudio_ptp::monitor::run(
         &transports,
         &mut tracker,
-        |obs| {
+        |observation| {
             total += 1;
-            match &obs {
+            match &observation {
                 Observation::V2(_, _, meta) | Observation::V1(_, meta) => {
                     if meta.port.is_some() {
                         udp_seen += 1
                     } else {
-                        l2_seen += 1
+                        layer_2_seen += 1
                     }
                 }
                 Observation::Undecodable { .. } => {}
             }
-            match obs {
-                Observation::V2(msg, correlation, meta) => {
-                    if domain_filter.is_some_and(|d| d != msg.domain) {
+            match observation {
+                Observation::V2(message, correlation, meta) => {
+                    if domain_filter.is_some_and(|domain| domain != message.domain) {
                         return;
                     }
-                    table.record(&msg, &meta);
-                    diagnostics.observe(&msg, &meta);
+                    table.record(&message, &meta);
+                    diagnostics.observe(&message, &meta);
                     if summary_only {
                         return;
                     }
 
                     let elapsed = meta.at.saturating_duration_since(started);
-                    let transport = match msg.variant {
+                    let transport = match message.variant {
                         Variant::Gptp => "gPTP",
                         Variant::V2Ethernet => "v2/L2",
                         Variant::V2Udp => "v2/UDP",
@@ -148,7 +153,7 @@ fn main() {
                     };
                     let port = meta
                         .port
-                        .map(|p| p.to_string())
+                        .map(|port_number| port_number.to_string())
                         .unwrap_or_else(|| "L2".into());
 
                     let mut line = format!(
@@ -156,70 +161,73 @@ fn main() {
                         elapsed.as_secs_f64(),
                         transport,
                         port,
-                        msg.message_type.label(),
-                        msg.sequence_id,
-                        msg.domain,
-                        msg.source_id()
+                        message.message_type.label(),
+                        message.sequence_id,
+                        message.domain,
+                        message.source_id()
                     );
 
                     // The detail that makes each message type useful to read.
-                    match msg.message_type {
+                    match message.message_type {
                         MessageType::Sync => {
-                            line.push_str(if msg.is_two_step() {
+                            line.push_str(if message.is_two_step() {
                                 "  [twoStep — Follow_Up expected]"
                             } else {
                                 "  [oneStep — no Follow_Up will come]"
                             });
                         }
                         MessageType::Announce => {
-                            if let Some(a) = &msg.announce {
+                            if let Some(announce) = &message.announce {
                                 line.push_str(&format!(
                                     "\n           ↳ GM {} prio {}/{} class {} ({}) acc {} src {} steps {}",
-                                    format_clock_id(&a.grandmaster_identity),
-                                    a.grandmaster_priority1,
-                                    a.grandmaster_priority2,
-                                    a.grandmaster_quality.class,
-                                    a.grandmaster_quality.class_meaning(),
-                                    a.grandmaster_quality.accuracy_meaning(),
-                                    a.time_source_meaning(),
-                                    a.steps_removed,
+                                    format_clock_id(&announce.grandmaster_identity),
+                                    announce.grandmaster_priority1,
+                                    announce.grandmaster_priority2,
+                                    announce.grandmaster_quality.class,
+                                    announce.grandmaster_quality.class_meaning(),
+                                    announce.grandmaster_quality.accuracy_meaning(),
+                                    announce.time_source_meaning(),
+                                    announce.steps_removed,
                                 ));
                             }
                         }
                         _ => {
-                            if let Some(ts) = msg.timestamp {
-                                if !ts.is_zero() {
-                                    line.push_str(&format!("  t={ts}"));
+                            if let Some(timestamp) = message.timestamp {
+                                if !timestamp.is_zero() {
+                                    line.push_str(&format!("  t={timestamp}"));
                                 }
                             }
                         }
                     }
-                    if msg.correction_ns.abs() > 0.001 {
-                        line.push_str(&format!("  corr {:.3}ns", msg.correction_ns));
+                    if message.correction_ns.abs() > 0.001 {
+                        line.push_str(&format!("  corr {:.3}ns", message.correction_ns));
                     }
                     println!("{line}");
 
                     // The purpose of the tool: show what this message answered.
-                    if let Some(c) = correlation {
+                    if let Some(correlation_found) = correlation {
                         println!(
                             "           ↳ completes {} seq {} — observed {:.3}ms after it",
-                            c.responds_to.label(),
-                            c.sequence_id,
-                            c.observed_gap.as_secs_f64() * 1000.0
+                            correlation_found.responds_to.label(),
+                            correlation_found.sequence_id,
+                            correlation_found.observed_gap.as_secs_f64() * 1000.0
                         );
                     }
                 }
-                Observation::V1(m, meta) => {
+                Observation::V1(version_1_message, meta) => {
                     // v1 has no domain number, only a subdomain name. The map lets one --domain filter cover both.
-                    if domain_filter
-                        .is_some_and(|d| d != apkaudio_ptp::v1::subdomain_as_domain(&m.subdomain))
-                    {
+                    if domain_filter.is_some_and(|domain| {
+                        domain
+                            != apkaudio_ptp::version_1::subdomain_as_domain(
+                                &version_1_message.subdomain,
+                            )
+                    }) {
                         return;
                     }
                     // Record it, do not only count it. If the tool counts v1 and then drops it, the busiest sender on a
-                    // bench is not visible in a summary that tells that all is healthy. The MQTT agent had the same
+                    // bench is not visible in a summary that tells that all is healthy. The MQTT (Message Queuing Telemetry Transport) agent had the same
                     // defect, and it was already corrected there.
-                    table.record_v1(&m, &meta);
+                    table.record_v1(&version_1_message, &meta);
                     if summary_only {
                         return;
                     }
@@ -228,12 +236,12 @@ fn main() {
                         meta.at.saturating_duration_since(started).as_secs_f64(),
                         "v1",
                         meta.port
-                            .map(|p| p.to_string())
+                            .map(|port_number| port_number.to_string())
                             .unwrap_or_else(|| "L2".into()),
-                        m.message_type.label(),
-                        m.sequence_id,
-                        m.subdomain,
-                        apkaudio_ptp::v1::format_uuid(&m.source_uuid),
+                        version_1_message.message_type.label(),
+                        version_1_message.sequence_id,
+                        version_1_message.subdomain,
+                        apkaudio_ptp::version_1::format_uuid(&version_1_message.source_uuid),
                     );
                 }
                 Observation::Undecodable { reason, meta } => {
@@ -253,12 +261,12 @@ fn main() {
                     total,
                     undecodable,
                     udp_seen,
-                    l2_seen,
+                    layer_2_seen,
                     &transports,
                 );
             }
         },
-        || stop.load(Ordering::SeqCst) || deadline.is_some_and(|d| Instant::now() > d),
+        || stop.load(Ordering::SeqCst) || deadline.is_some_and(|limit| Instant::now() > limit),
     );
 
     // No packet tells that a master went silent during the capture. Thus a sweep gives the last word on the
@@ -270,7 +278,7 @@ fn main() {
             total,
             undecodable,
             udp: udp_seen,
-            l2: l2_seen,
+            l2: layer_2_seen,
         };
         println!(
             "{}",
@@ -289,20 +297,23 @@ fn main() {
             total,
             undecodable,
             udp_seen,
-            l2_seen,
+            layer_2_seen,
             &transports,
         );
     }
 }
 
 /// Gives the value after `flag` in the arguments, if any. Why: `--seconds` and `--domain` take a value.
-fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+fn argument_value(arguments: &[String], flag: &str) -> Option<String> {
+    arguments
+        .windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
 }
 
 /// Prints the clock table, the firewall warning, the diagnostics of each clock and the elections.
 ///
-/// Why: `--summary` prints it approx. each 5 s, and the tool prints it at the end of a capture that is not `--json`.
+/// Why: `--summary` prints it about each 5 seconds, and the tool prints it at the end of a capture that is not `--json`.
 #[allow(clippy::too_many_arguments)]
 fn print_summary(
     table: &ClockTable,
@@ -310,18 +321,18 @@ fn print_summary(
     total: u64,
     undecodable: u64,
     udp_seen: u64,
-    l2_seen: u64,
+    layer_2_seen: u64,
     transports: &Transports,
 ) {
     println!("\n═══════════════════════ CLOCKS SEEN ═══════════════════════");
     println!(
-        "{total} PTP messages ({undecodable} undecodable) — {udp_seen} UDP, {l2_seen} Layer 2\n"
+        "{total} PTP messages ({undecodable} undecodable) — {udp_seen} UDP, {layer_2_seen} Layer 2\n"
     );
 
     // The firewall sign. Tell it clearly: each other symptom of it looks the same as "there is no PTP here".
     if udp_seen == 0 && !transports.udp.is_empty() {
         println!("⚠️  UDP sockets are open but received NOTHING.");
-        if l2_seen > 0 {
+        if layer_2_seen > 0 {
             println!("   Layer 2 capture IS working, which narrows it sharply: raw AF_PACKET");
             println!("   sits below netfilter, UDP does not. A host firewall dropping inbound");
             println!("   UDP produces exactly this split.");
@@ -343,10 +354,10 @@ fn print_summary(
 
     let mut clocks: Vec<_> = table.clocks.values().collect();
     // Grandmasters first, then by identity, so that the important rows come first.
-    clocks.sort_by_key(|c| (c.steps_removed.unwrap_or(u16::MAX), c.key.label()));
+    clocks.sort_by_key(|clock| (clock.steps_removed.unwrap_or(u16::MAX), clock.key.label()));
 
-    for c in clocks {
-        let role = if c.is_grandmaster() {
+    for clock in clocks {
+        let role = if clock.is_grandmaster() {
             "GRANDMASTER"
         } else {
             "clock"
@@ -354,50 +365,57 @@ fn print_summary(
         println!(
             "┌─ {} {} [{}] domain {}",
             role,
-            c.key.label(),
-            c.variant.label(),
-            c.domain
+            clock.key.label(),
+            clock.variant.label(),
+            clock.domain
         );
-        if let Some(gm) = c.grandmaster {
-            println!("│  follows GM   {}", format_clock_id(&gm));
+        if let Some(grandmaster) = clock.grandmaster {
+            println!("│  follows GM   {}", format_clock_id(&grandmaster));
         }
-        if let Some(class) = c.grandmaster_class {
-            let q = apkaudio_ptp::message::ClockQuality {
+        if let Some(class) = clock.grandmaster_class {
+            let quality = apkaudio_ptp::message::ClockQuality {
                 class,
-                accuracy: c.grandmaster_accuracy.unwrap_or(0xFE),
+                accuracy: clock.grandmaster_accuracy.unwrap_or(0xFE),
                 offset_scaled_log_variance: 0,
             };
             println!(
                 "│  GM quality   class {class} ({}) / accuracy {}",
-                q.class_meaning(),
-                q.accuracy_meaning()
+                quality.class_meaning(),
+                quality.accuracy_meaning()
             );
         }
-        if let Some(steps) = c.steps_removed {
+        if let Some(steps) = clock.steps_removed {
             println!("│  stepsRemoved {steps}");
         }
-        if let (Some(p1), Some(p2)) = (c.priority1, c.priority2) {
-            println!("│  priority     {p1} / {p2}");
+        if let (Some(priority_1), Some(priority_2)) = (clock.priority1, clock.priority2) {
+            println!("│  priority     {priority_1} / {priority_2}");
         }
-        if let Some(utc) = c.utc_offset {
+        if let Some(utc) = clock.utc_offset {
             println!("│  UTC offset   {utc}s");
         }
-        if let Some(i) = c.sync_interval {
+        if let Some(interval) = clock.sync_interval {
             println!(
                 "│  Sync every   {:.3}s  ({})",
-                i,
-                if c.two_step { "two-step" } else { "one-step" }
+                interval,
+                if clock.two_step {
+                    "two-step"
+                } else {
+                    "one-step"
+                }
             );
         }
-        if let Some(i) = c.announce_interval {
-            println!("│  Announce ev. {i:.3}s");
+        if let Some(interval) = clock.announce_interval {
+            println!("│  Announce ev. {interval:.3}s");
         }
-        let mut counts: Vec<_> = c.message_counts.iter().collect();
+        let mut counts: Vec<_> = clock.message_counts.iter().collect();
         counts.sort();
-        let counts: Vec<String> = counts.iter().map(|(k, v)| format!("{k} ×{v}")).collect();
+        let counts: Vec<String> = counts
+            .iter()
+            .map(|(message_name, count)| format!("{message_name} ×{count}"))
+            .collect();
         println!("│  messages     {}", counts.join(", "));
-        println!("│  seen on      {} via {}", c.interface, c.source);
-        print_clock_diagnostics(diagnostics, c);
+        println!("│  seen on      {} via {}", clock.interface, clock.source);
+        print_clock_diagnostics(diagnostics, clock);
         println!("└─");
     }
 
@@ -488,7 +506,7 @@ fn print_clock_diagnostics(diagnostics: &Diagnostics, record: &apkaudio_ptp::mon
 /// Why: two live grandmasters in one domain is the most important finding of the summary.
 fn print_elections(diagnostics: &Diagnostics) {
     let mut domains: Vec<_> = diagnostics.election.domains.values().collect();
-    domains.sort_by_key(|d| (d.domain, d.variant.label()));
+    domains.sort_by_key(|election| (election.domain, election.variant.label()));
     if domains.is_empty() {
         return;
     }
@@ -543,11 +561,11 @@ fn print_elections(diagnostics: &Diagnostics) {
                 now.saturating_duration_since(change.at).as_secs_f64(),
                 change
                     .from
-                    .map(|g| format_clock_id(&g))
+                    .map(|grandmaster| format_clock_id(&grandmaster))
                     .unwrap_or_else(|| "—".into()),
                 change
                     .to
-                    .map(|g| format_clock_id(&g))
+                    .map(|grandmaster| format_clock_id(&grandmaster))
                     .unwrap_or_else(|| "none".into()),
                 change.reason.label(),
             );
@@ -555,18 +573,18 @@ fn print_elections(diagnostics: &Diagnostics) {
     }
 }
 
-/// Installs a small SIGINT handler, so that Ctrl-C prints the summary and does not lose it.
+/// Installs a small SIGINT (interrupt signal) handler, so that Ctrl-C prints the summary and does not lose it.
 /// Why: a capture without `--seconds` ends with Ctrl-C.
-unsafe fn install_sigint<F: Fn() + Send + Sync + 'static>(f: F) {
+unsafe fn install_sigint<Handler: Fn() + Send + Sync + 'static>(handler: Handler) {
     use std::sync::OnceLock;
     /// The handler that the signal calls. It is set one time.
     static HANDLER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
     /// The C signal handler: it calls `HANDLER`.
-    extern "C" fn trampoline(_sig: i32) {
-        if let Some(h) = HANDLER.get() {
-            h();
+    extern "C" fn trampoline(_signal_number: i32) {
+        if let Some(installed) = HANDLER.get() {
+            installed();
         }
     }
-    let _ = HANDLER.set(Box::new(f));
+    let _ = HANDLER.set(Box::new(handler));
     unsafe { libc::signal(libc::SIGINT, trampoline as *const () as libc::sighandler_t) };
 }

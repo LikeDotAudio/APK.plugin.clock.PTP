@@ -29,7 +29,7 @@ PTP v1/v2 (UDP 319/320) and gPTP (raw Ethernet 0x88F7) listener: clocks, grandma
 Score key: 3 meets the standard · 2 minor gaps · 1 significant gaps · 0 absent / violated.
 
 ## Findings
-1. GOOD — the raw-socket boundary is one module: `libc` is used only in [SRC/src/net.rs](../../SRC/src/net.rs) (and the bench bin [SRC/src/bin/ptp-monitor.rs](../../SRC/src/bin/ptp-monitor.rs)); parsing (the shared `apkaudio_ravenna::ptp`, [SRC/src/v1.rs](../../SRC/src/v1.rs)) is pure and tested.
+1. GOOD — the raw-socket boundary is one module: `libc` is used only in [SRC/src/net.rs](../../SRC/src/net.rs) (and the bench bin [SRC/src/bin/ptp-monitor.rs](../../SRC/src/bin/ptp-monitor.rs)); parsing (the shared `apkaudio_ravenna::ptp`, [SRC/src/version_1.rs](../../SRC/src/version_1.rs)) is pure and tested.
 2. GOOD — counters and agent state go through `apkaudio_contracts::agent_counters` / `agent_state`, presence through `apk_plugin_runner::presence`, and every publish through `apk_plugin_runner::unkept` ([SRC/src/agent.rs](../../SRC/src/agent.rs)).
 3. Needs owner — tag this crate's releases (crate `0.1.0`, no tags); the coordinator publishes them (TAG-REQUEST filed).
 
