@@ -33,7 +33,7 @@ pub const MODULE: &str = "ptp";
 ///
 /// Why: a self test must not depend on the directory from which it starts. The plugin image holds binaries, not this
 /// source tree. A check that passes at a terminal and fails in the container is worse than no check.
-pub(crate) const CONFIG_INI: &str = include_str!("../config.ini");
+pub(crate) const CONFIGURATION_FILE_TEXT: &str = include_str!("../config.ini");
 
 /// Runs each check that this crate can make about itself at `depth`, and gives the report.
 ///
@@ -42,7 +42,7 @@ pub fn self_test(depth: Depth) -> Report {
     let mut report = Report::new(MODULE, depth);
 
     // Each crate answers these two checks. The first proves that this crate can address its own mailbox. The second
-    // proves that the name of the mailbox is the name under which the config walk publishes the crate.
+    // proves that the name of the mailbox is the name under which the configuration walk publishes the crate.
     report.record(Check::from_result(
         "landing_spots_build",
         Depth::Own,
@@ -53,7 +53,7 @@ pub fn self_test(depth: Depth) -> Report {
         "config_section_still_names_this_module",
         Depth::Own,
         "config.ini declares this module under the name the bus knows it by",
-        config_declares_module(),
+        configuration_declares_module(),
     ));
 
     // The EUI-64 map, in the two directions. If a clock id shows one way and maps back to a different MAC, one
@@ -101,13 +101,13 @@ pub fn self_test(depth: Depth) -> Report {
 ///
 /// Why: such a name disconnects this crate from its own mailbox, and nothing else shows the failure.
 fn landing_spots() -> Result<(), String> {
-    use apkaudio_contracts::self_test as st;
-    st::engage_topic(MODULE).map_err(|e| format!("{e:?}"))?;
-    st::run_topic(MODULE).map_err(|e| format!("{e:?}"))?;
-    apkaudio_contracts::baremetal_io::module_incoming(MODULE, st::LEAF_RESULT)
-        .map_err(|e| format!("{e:?}"))?;
-    apkaudio_contracts::baremetal_io::module_incoming(MODULE, st::LEAF_REPORT)
-        .map_err(|e| format!("{e:?}"))?;
+    use apkaudio_contracts::self_test as self_test_contract;
+    self_test_contract::engage_topic(MODULE).map_err(|error| format!("{error:?}"))?;
+    self_test_contract::run_topic(MODULE).map_err(|error| format!("{error:?}"))?;
+    apkaudio_contracts::baremetal_io::module_incoming(MODULE, self_test_contract::LEAF_RESULT)
+        .map_err(|error| format!("{error:?}"))?;
+    apkaudio_contracts::baremetal_io::module_incoming(MODULE, self_test_contract::LEAF_REPORT)
+        .map_err(|error| format!("{error:?}"))?;
     Ok(())
 }
 
@@ -117,16 +117,19 @@ fn landing_spots() -> Result<(), String> {
 /// section (`publish_config` in DISCOVERY.Engine/SRC/RUNNER/src/lib.rs). If the section gets a new name and the crate
 /// does not, the configuration goes on the bus under a name that nothing reads. Each display then keeps the last
 /// good copy, and nothing shows the failure.
-fn config_declares_module() -> Result<(), String> {
+fn configuration_declares_module() -> Result<(), String> {
     let wanted = format!("[{MODULE}]");
-    if CONFIG_INI.lines().any(|line| line.trim() == wanted) {
+    if CONFIGURATION_FILE_TEXT
+        .lines()
+        .any(|line| line.trim() == wanted)
+    {
         Ok(())
     } else {
         Err(format!("config.ini does not declare {wanted}"))
     }
 }
 
-/// Runs the same self test across a workspace boundary: a depth word in, JSON out.
+/// Runs the same self test across a workspace boundary: a depth word in, JSON (JavaScript Object Notation) out.
 ///
 /// Why: the supervisor that collects the reports is in the `Core` workspace. That workspace has its OWN lockfile and
 /// shares one `target/` with this workspace. A `Report` is the same type on the two sides only while the two locks

@@ -154,7 +154,7 @@ pub struct ElectionChange {
     pub reason: Reason,
 }
 
-/// The election in one domain of one PTP variant on one NIC.
+/// The election in one domain of one PTP (Precision Time Protocol) variant on one NIC (Network Interface Card).
 ///
 /// Why: a domain is the scope of an election. The variant is part of it, because a device that runs PTPv2 and gPTP
 /// on one NIC is two logical clocks that can elect differently. If the two were one, two healthy independent
@@ -325,9 +325,9 @@ impl ElectionWatch {
             self.domains
                 .entry((interface.to_string(), message.domain, message.variant))
                 .or_insert_with(|| {
-                    let mut e = DomainElection::new(message.domain, message.variant, at);
-                    e.interface = interface.to_string();
-                    e
+                    let mut election = DomainElection::new(message.domain, message.variant, at);
+                    election.interface = interface.to_string();
+                    election
                 })
                 .observe(message, at);
         }
@@ -355,11 +355,14 @@ impl ElectionWatch {
         variant: Variant,
     ) -> Option<&DomainElection> {
         match interface {
-            Some(i) => self.domains.get(&(i.to_string(), domain, variant)),
+            Some(interface_name) => {
+                self.domains
+                    .get(&(interface_name.to_string(), domain, variant))
+            }
             None => self
                 .domains
                 .values()
-                .find(|e| e.domain == domain && e.variant == variant),
+                .find(|election| election.domain == domain && election.variant == variant),
         }
     }
 
@@ -386,12 +389,12 @@ impl ElectionWatch {
         match interface {
             Some(_) => self
                 .domain_on(interface, domain, variant)
-                .and_then(|e| e.claims.get(identity)),
+                .and_then(|election| election.claims.get(identity)),
             None => self
                 .domains
                 .values()
-                .filter(|e| e.domain == domain && e.variant == variant)
-                .find_map(|e| e.claims.get(identity)),
+                .filter(|election| election.domain == domain && election.variant == variant)
+                .find_map(|election| election.claims.get(identity)),
         }
     }
 }
@@ -468,13 +471,13 @@ mod tests {
         let at = Instant::now();
         watch.observe_on(&announce(WORSE, WORSE, 128, 6, 128, 0, 1), "enp5s0f0", at);
         watch.observe_on(&announce(BETTER, BETTER, 128, 6, 128, 0, 1), "enp12s0", at);
-        let a = watch
+        let election_on_first = watch
             .domain_on(Some("enp5s0f0"), 0, Variant::V2Udp)
             .unwrap();
-        let b = watch.domain_on(Some("enp12s0"), 0, Variant::V2Udp).unwrap();
-        assert!(!a.unresolved() && !b.unresolved());
-        assert_eq!(a.elected, Some(WORSE));
-        assert_eq!(b.elected, Some(BETTER));
+        let election_on_second = watch.domain_on(Some("enp12s0"), 0, Variant::V2Udp).unwrap();
+        assert!(!election_on_first.unresolved() && !election_on_second.unresolved());
+        assert_eq!(election_on_first.elected, Some(WORSE));
+        assert_eq!(election_on_second.elected, Some(BETTER));
     }
 
     /// Two masters that send Announce messages at the same time are an election in progress or a split network. The

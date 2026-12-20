@@ -54,7 +54,7 @@ fn json_string(raw: &str) -> String {
     out
 }
 
-/// Writes `Some(v)` as a JSON value, and `None` as `null`, never as `"-"`.
+/// Writes `Some(value)` as a JSON value, and `None` as `null`, never as `"-"`.
 ///
 /// Why: the dash is for the display. A consumer that gets `null` knows that no device announced the field. A consumer
 /// that gets `"-"` must guess if the value is missing, or if a device announced a dash.

@@ -47,7 +47,7 @@ struct PendingPeer {
 /// time stamp and this host's clock at the arrival of the packet:
 ///
 /// ```text
-///   apparent offset = (arrival on this host, in TAI)
+///   apparent offset = (arrival on this host, in TAI (International Atomic Time))
 ///                   - (t1 + every correctionField on the way)
 /// ```
 ///
@@ -62,7 +62,7 @@ struct PendingPeer {
 /// second. That value goes wrong first when a master falls out of lock, hours before a listener can hear a problem.
 ///
 /// The record adds the samples relative to `base_nanos`, not as absolute nanoseconds since the epoch. An absolute
-/// PTP time stamp is approx. 1.8e18 ns, and an `f64` has 53 bits. Thus a sum of the absolute values loses the
+/// PTP (Precision Time Protocol) time stamp is about 1.8e18 nanoseconds, and an `f64` has 53 bits. Thus a sum of the absolute values loses the
 /// nanoseconds that the measurement is about.
 #[derive(Debug, Clone)]
 pub struct MasterOffset {
@@ -80,7 +80,7 @@ pub struct MasterOffset {
     product_total: f64,
     first_at: Instant,
     pub last_at: Instant,
-    /// True after an Announce in this domain gave `currentUtcOffset`. Without it, the arrival time stamp is UTC and
+    /// True after an Announce in this domain gave `currentUtcOffset`. Without it, the arrival time stamp is UTC (Coordinated Universal Time) and
     /// `t1` is TAI. The two are different by the leap-second count, which puts 37 false seconds in the answer.
     pub utc_offset_applied: bool,
     /// True when the master marks its time stamps as on the PTP timescale. When false, the epoch is arbitrary and the
@@ -156,7 +156,7 @@ impl MasterOffset {
     /// Gives the frequency error against this master, in nanoseconds per second.
     ///
     /// Why: a master that falls out of lock drifts first. This is the least-squares slope of the apparent offset
-    /// against the time. Two samples 1 ms apart give a slope that is only noise. Thus the function gives no answer
+    /// against the time. Two samples 1 millisecond apart give a slope that is only noise. Thus the function gives no answer
     /// until there are 8 samples over at least 1 s.
     pub fn drift_per_second(&self) -> Option<f64> {
         if self.samples < 8 {
@@ -453,7 +453,7 @@ mod tests {
     use super::*;
     use crate::message::parse;
 
-    const GM: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
+    const GRANDMASTER: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
 
     /// Makes a v2 message of type `message_type` with the given flags, time stamp and correction.
     fn message(
@@ -470,7 +470,7 @@ mod tests {
         payload[6] = if two_step { 0x02 } else { 0x00 };
         payload[7] = 0x08;
         payload[8..16].copy_from_slice(&(correction_nanos << 16).to_be_bytes());
-        payload[20..28].copy_from_slice(&GM);
+        payload[20..28].copy_from_slice(&GRANDMASTER);
         payload[28..30].copy_from_slice(&1u16.to_be_bytes());
         payload[30..32].copy_from_slice(&sequence.to_be_bytes());
         payload[33] = 0xFD;
@@ -485,17 +485,17 @@ mod tests {
         parse(&payload, Variant::V2Udp).unwrap()
     }
 
-    /// Makes an Announce from GM with `currentUtcOffset` = `utc_offset`.
+    /// Makes an Announce from GRANDMASTER with `currentUtcOffset` = `utc_offset`.
     fn announce(utc_offset: i16) -> PtpMessage {
         let mut payload = vec![0u8; 34];
         payload[0] = 0xB;
         payload[1] = 0x02;
-        payload[20..28].copy_from_slice(&GM);
+        payload[20..28].copy_from_slice(&GRANDMASTER);
         payload[28..30].copy_from_slice(&1u16.to_be_bytes());
         let mut body = vec![0u8; 30];
         body[10..12].copy_from_slice(&utc_offset.to_be_bytes());
         body[14] = 6;
-        body[19..27].copy_from_slice(&GM);
+        body[19..27].copy_from_slice(&GRANDMASTER);
         payload.extend_from_slice(&body);
         parse(&payload, Variant::V2Udp).unwrap()
     }
@@ -554,7 +554,7 @@ mod tests {
         assert!(watch.masters.is_empty(), "a Sync alone is not yet a sample");
         watch.observe(
             &message(0x8, 9, true, Some((1_000_000_037, 0)), 0),
-            // 40 ms later. This time must not show in the answer.
+            // 40 milliseconds later. This time must not show in the answer.
             wall(1_000_000_000, 40_250_000),
             at,
         );

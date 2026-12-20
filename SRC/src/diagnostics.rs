@@ -30,7 +30,7 @@ const LOSS_LIMIT: f64 = 0.01;
 /// jittery: 20 %.
 ///
 /// Why: the limit is a part of the interval, not a time in nanoseconds. The same swing is nothing at a 1 s Announce
-/// rate and severe at a 125 ms gPTP Sync rate. A fixed time limit is wrong at one end or the other.
+/// rate and severe at a 125 milliseconds gPTP Sync rate. A fixed time limit is wrong at one end or the other.
 const VARIATION_LIMIT: f64 = 0.20;
 
 /// The number of messages that must come before a verdict other than `Unknown`.
@@ -162,7 +162,7 @@ impl Diagnostics {
         totals
     }
 
-    /// Gives the verdict against the election of the domain on any NIC. For the tests only.
+    /// Gives the verdict against the election of the domain on any NIC (Network Interface Card). For the tests only.
     ///
     /// Why test-only: a caller with a clock must give the clock's NIC (`verdict_on`). With no NIC, a master change on
     /// one NIC can show as `unstable` on a clock of an other NIC (issue #1).
@@ -175,7 +175,7 @@ impl Diagnostics {
     ///
     /// Why: the agent, the monitor and the report show one word for each port. The checks go from the worst to the
     /// best, and the first condition that is true is the answer. Thus a contested domain never shows as only jittery.
-    /// Two PTP networks on one domain, on two NICs, are not contested. Thus the callers give the clock's NIC. With
+    /// Two PTP (Precision Time Protocol) networks on one domain, on two NICs, are not contested. Thus the callers give the clock's NIC. With
     /// `interface` = None, it uses the domain on any NIC.
     pub fn verdict_on(
         &self,
@@ -226,10 +226,10 @@ mod tests {
     use crate::monitor::Meta;
     use std::time::{Duration, UNIX_EPOCH};
 
-    const GM: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
+    const GRANDMASTER: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
     const OTHER: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xFF, 0xFE, 0x00, 0x00, 0x01];
 
-    /// Makes capture data at `at`, from a UDP source on port 319.
+    /// Makes capture data at `at`, from a UDP (User Datagram Protocol) source on port 319.
     fn meta(at: Instant) -> Meta {
         Meta {
             source: "44.44.44.154".into(),
@@ -240,7 +240,7 @@ mod tests {
         }
     }
 
-    /// Makes a Sync from `clock` with sequence `sequence` and a 125 ms interval.
+    /// Makes a Sync from `clock` with sequence `sequence` and a 125 milliseconds interval.
     fn sync(clock: [u8; 8], sequence: u16) -> PtpMessage {
         let mut payload = vec![0u8; 34];
         payload[0] = 0x0;
@@ -269,11 +269,11 @@ mod tests {
         parse(&payload, Variant::V2Udp).unwrap()
     }
 
-    /// Feeds `count` Syncs from GM, `gap` seconds apart.
+    /// Feeds `count` Syncs from GRANDMASTER, `gap` seconds apart.
     fn steady(diagnostics: &mut Diagnostics, start: Instant, count: u16, gap: f64) {
         for step in 0..count {
             let at = start + Duration::from_secs_f64(gap * f64::from(step));
-            diagnostics.observe(&sync(GM, step), &meta(at));
+            diagnostics.observe(&sync(GRANDMASTER, step), &meta(at));
         }
     }
 
@@ -293,7 +293,7 @@ mod tests {
                     diagnostics.observe(&announce(*grandmaster, *grandmaster, *class), &meta(at));
                 }
             }
-            diagnostics.observe(&sync(GM, step), &meta(at));
+            diagnostics.observe(&sync(GRANDMASTER, step), &meta(at));
         }
     }
 
@@ -302,7 +302,7 @@ mod tests {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
         steady(&mut diagnostics, start, 40, 0.125);
-        let key = PortKey::of(&sync(GM, 0));
+        let key = PortKey::of(&sync(GRANDMASTER, 0));
         assert_eq!(diagnostics.verdict(&key, None), Verdict::Stable);
     }
 
@@ -311,7 +311,7 @@ mod tests {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
         steady(&mut diagnostics, start, 3, 0.125);
-        let key = PortKey::of(&sync(GM, 0));
+        let key = PortKey::of(&sync(GRANDMASTER, 0));
         assert_eq!(diagnostics.verdict(&key, None), Verdict::Unknown);
     }
 
@@ -323,11 +323,11 @@ mod tests {
         // Each fourth Sync is missing.
         for step in 0..40u16 {
             if step % 4 != 0 {
-                diagnostics.observe(&sync(GM, step), &meta(at));
+                diagnostics.observe(&sync(GRANDMASTER, step), &meta(at));
             }
             at += Duration::from_secs_f64(0.125);
         }
-        let key = PortKey::of(&sync(GM, 0));
+        let key = PortKey::of(&sync(GRANDMASTER, 0));
         assert_eq!(diagnostics.verdict(&key, None), Verdict::Lossy);
     }
 
@@ -337,10 +337,10 @@ mod tests {
         let start = Instant::now();
         let mut at = start;
         for step in 0..40u16 {
-            diagnostics.observe(&sync(GM, step), &meta(at));
+            diagnostics.observe(&sync(GRANDMASTER, step), &meta(at));
             at += Duration::from_secs_f64(if step == 20 { 0.400 } else { 0.125 });
         }
-        let key = PortKey::of(&sync(GM, 0));
+        let key = PortKey::of(&sync(GRANDMASTER, 0));
         assert_eq!(diagnostics.verdict(&key, None), Verdict::Jittery);
     }
 
@@ -349,16 +349,22 @@ mod tests {
     fn holdover_outranks_a_clean_stream() {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
-        steady_announced(&mut diagnostics, start, 40, &[(GM, 6)]);
-        let key = PortKey::of(&sync(GM, 0));
-        assert_eq!(diagnostics.verdict(&key, Some(GM)), Verdict::Stable);
+        steady_announced(&mut diagnostics, start, 40, &[(GRANDMASTER, 6)]);
+        let key = PortKey::of(&sync(GRANDMASTER, 0));
+        assert_eq!(
+            diagnostics.verdict(&key, Some(GRANDMASTER)),
+            Verdict::Stable
+        );
 
         // The same master still sends Announce messages, but it is no longer locked to its reference.
         diagnostics.observe(
-            &announce(GM, GM, 7),
+            &announce(GRANDMASTER, GRANDMASTER, 7),
             &meta(start + Duration::from_secs_f64(5.0)),
         );
-        assert_eq!(diagnostics.verdict(&key, Some(GM)), Verdict::Holdover);
+        assert_eq!(
+            diagnostics.verdict(&key, Some(GRANDMASTER)),
+            Verdict::Holdover
+        );
     }
 
     /// Two grandmasters in one domain is worse than each other verdict. Nothing else on the list stops two halves of a
@@ -367,11 +373,18 @@ mod tests {
     fn a_contested_domain_outranks_every_other_verdict() {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
-        steady_announced(&mut diagnostics, start, 40, &[(GM, 6), (OTHER, 6)]);
-        let key = PortKey::of(&sync(GM, 0));
+        steady_announced(&mut diagnostics, start, 40, &[(GRANDMASTER, 6), (OTHER, 6)]);
+        let key = PortKey::of(&sync(GRANDMASTER, 0));
         let election = diagnostics.election.domain(0, Variant::V2Udp).unwrap();
-        assert_eq!(election.elected, Some(GM), "identity is the final tiebreak");
-        assert_eq!(diagnostics.verdict(&key, Some(GM)), Verdict::Contested);
+        assert_eq!(
+            election.elected,
+            Some(GRANDMASTER),
+            "identity is the final tiebreak"
+        );
+        assert_eq!(
+            diagnostics.verdict(&key, Some(GRANDMASTER)),
+            Verdict::Contested
+        );
     }
 
     /// A dead master must not stay elected only because no message comes. The sweep makes silence a change of state.
@@ -379,7 +392,7 @@ mod tests {
     fn settling_expires_a_master_that_stopped_announcing() {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
-        diagnostics.observe(&announce(GM, GM, 6), &meta(start));
+        diagnostics.observe(&announce(GRANDMASTER, GRANDMASTER, 6), &meta(start));
         assert!(
             diagnostics
                 .election
@@ -404,13 +417,13 @@ mod tests {
     fn the_first_election_in_a_domain_is_not_a_reelection() {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
-        steady_announced(&mut diagnostics, start, 40, &[(GM, 6)]);
+        steady_announced(&mut diagnostics, start, 40, &[(GRANDMASTER, 6)]);
         assert_eq!(diagnostics.totals().reelections, 0);
         assert_eq!(diagnostics.totals().class_changes, 0);
 
         // The master goes into holdover, then a second master takes the domain.
         diagnostics.observe(
-            &announce(GM, GM, 248),
+            &announce(GRANDMASTER, GRANDMASTER, 248),
             &meta(start + Duration::from_secs_f64(5.0)),
         );
         assert_eq!(diagnostics.totals().class_changes, 1);
@@ -443,20 +456,31 @@ mod tests {
         }
     }
 
-    /// Feeds two PTP networks on domain 0, one on each NIC. On `eth-b`, GM announces with `class_b` and sends Sync.
-    /// On `eth-a`, OTHER announces once at the start, and GM (class `class_a`) announces each second.
+    /// Feeds two PTP networks on domain 0, one on each NIC. On `eth-b`, GRANDMASTER announces with `class_on_second_network` and sends Sync.
+    /// On `eth-a`, OTHER announces once at the start, and GRANDMASTER (class `class_on_first_network`) announces each second.
     /// Why: the two-NIC tests show that a change on one NIC does not change the verdict of a clock on the other NIC.
-    fn two_networks(diagnostics: &mut Diagnostics, start: Instant, class_a: u8, class_b: u8) {
+    fn two_networks(
+        diagnostics: &mut Diagnostics,
+        start: Instant,
+        class_on_first_network: u8,
+        class_on_second_network: u8,
+    ) {
         for step in 0..40u16 {
             let at = start + Duration::from_secs_f64(0.125 * f64::from(step));
             if step == 0 {
                 diagnostics.observe(&announce(OTHER, OTHER, 6), &meta_on(at, "eth-a"));
             }
             if step % 8 == 0 {
-                diagnostics.observe(&announce(GM, GM, class_a), &meta_on(at, "eth-a"));
-                diagnostics.observe(&announce(GM, GM, class_b), &meta_on(at, "eth-b"));
+                diagnostics.observe(
+                    &announce(GRANDMASTER, GRANDMASTER, class_on_first_network),
+                    &meta_on(at, "eth-a"),
+                );
+                diagnostics.observe(
+                    &announce(GRANDMASTER, GRANDMASTER, class_on_second_network),
+                    &meta_on(at, "eth-b"),
+                );
             }
-            diagnostics.observe(&sync(GM, step), &meta_on(at, "eth-b"));
+            diagnostics.observe(&sync(GRANDMASTER, step), &meta_on(at, "eth-b"));
         }
     }
 
@@ -467,20 +491,20 @@ mod tests {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
         two_networks(&mut diagnostics, start, 6, 6);
-        let key = PortKey::of(&sync(GM, 0));
-        // On eth-a: OTHER is elected first, GM wins, then OTHER times out. Two changes and one claim: unstable.
-        let a = diagnostics
+        let key = PortKey::of(&sync(GRANDMASTER, 0));
+        // On eth-a: OTHER is elected first, GRANDMASTER wins, then OTHER times out. Two changes and one claim: unstable.
+        let election_on_a = diagnostics
             .election
             .domain_on(Some("eth-a"), 0, Variant::V2Udp)
             .unwrap();
-        assert_eq!(a.changes, 2);
-        assert!(!a.unresolved());
+        assert_eq!(election_on_a.changes, 2);
+        assert!(!election_on_a.unresolved());
         assert_eq!(
-            diagnostics.verdict_on(&key, Some(GM), Some("eth-a")),
+            diagnostics.verdict_on(&key, Some(GRANDMASTER), Some("eth-a")),
             Verdict::Unstable
         );
         assert_eq!(
-            diagnostics.verdict_on(&key, Some(GM), Some("eth-b")),
+            diagnostics.verdict_on(&key, Some(GRANDMASTER), Some("eth-b")),
             Verdict::Stable
         );
     }
@@ -492,15 +516,15 @@ mod tests {
         let mut diagnostics = Diagnostics::default();
         let start = Instant::now();
         two_networks(&mut diagnostics, start, 7, 6);
-        let key = PortKey::of(&sync(GM, 0));
+        let key = PortKey::of(&sync(GRANDMASTER, 0));
         assert_eq!(
-            diagnostics.verdict_on(&key, Some(GM), Some("eth-b")),
+            diagnostics.verdict_on(&key, Some(GRANDMASTER), Some("eth-b")),
             Verdict::Stable
         );
-        let a = diagnostics
+        let claim_on_a = diagnostics
             .election
-            .claim_on(Some("eth-a"), 0, Variant::V2Udp, &GM)
+            .claim_on(Some("eth-a"), 0, Variant::V2Udp, &GRANDMASTER)
             .unwrap();
-        assert!(a.in_holdover());
+        assert!(claim_on_a.in_holdover());
     }
 }

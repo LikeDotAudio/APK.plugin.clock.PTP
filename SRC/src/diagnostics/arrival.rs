@@ -12,7 +12,7 @@ use std::time::Instant;
 
 /// One stream of messages: one port that sends one message type.
 ///
-/// Why: PTP keeps a separate `sequenceId` counter for each message type on each port. Thus this key is the exact
+/// Why: PTP (Precision Time Protocol) keeps a separate `sequenceId` counter for each message type on each port. Thus this key is the exact
 /// scope in which a gap in the sequence means a lost message. With a wider key (for example, one for each port), a
 /// Sync and an Announce share one counter, which they do not share on the wire. Then each second packet shows as a gap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -124,7 +124,7 @@ impl Cadence {
     /// Gives the part of this stream's messages that never came.
     ///
     /// Why: the verdict is lossy above a limit. The watch counts gaps in the sequence. Thus a message that the capture
-    /// dropped looks the same as a message that the network dropped. A listener after this NIC loses both, and the
+    /// dropped looks the same as a message that the network dropped. A listener after this NIC (Network Interface Card) loses both, and the
     /// watch makes up neither.
     pub fn loss_ratio(&self) -> Option<f64> {
         let expected = self.count + self.lost;
@@ -232,15 +232,15 @@ mod tests {
     use crate::message::{Variant, parse};
     use std::time::Duration;
 
-    const GM: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
+    const GRANDMASTER: [u8; 8] = [0x00, 0x0A, 0x92, 0xFF, 0xFE, 0x01, 0x56, 0xA3];
 
-    /// A Sync with `logMessageInterval` -3, the standard gPTP rate of 125 ms.
+    /// A Sync with `logMessageInterval` -3, the standard gPTP rate of 125 milliseconds.
     fn sync(sequence: u16) -> PtpMessage {
         let mut payload = vec![0u8; 34];
         payload[0] = 1 << 4;
         payload[1] = 0x02;
         payload[6] = 0x02;
-        payload[20..28].copy_from_slice(&GM);
+        payload[20..28].copy_from_slice(&GRANDMASTER);
         payload[28..30].copy_from_slice(&1u16.to_be_bytes());
         payload[30..32].copy_from_slice(&sequence.to_be_bytes());
         payload[33] = 0xFD;

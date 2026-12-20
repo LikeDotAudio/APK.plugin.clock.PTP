@@ -369,7 +369,7 @@ mod tests {
         tracker.observe(&test_message(0x2, 12, OTHER, false, 0), now); // Pdelay_Req from OTHER
         let response = tracker
             .observe(&test_message(0x3, 12, GRANDMASTER, true, 0), now)
-            .expect("response matches req");
+            .expect("response matches request");
         assert_eq!(response.responds_to, MessageType::PdelayReq);
 
         // The third message pairs with the response.
