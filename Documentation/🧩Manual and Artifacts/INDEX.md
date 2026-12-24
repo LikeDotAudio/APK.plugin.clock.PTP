@@ -8,5 +8,6 @@ How to use it and how it is built.
 | Page | What |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | PLUGIN.PTP architecture |
+| [INTERFACES.md](INTERFACES.md) | APK.plugin.clock.PTP — interfaces and deployment |
 | [SMOKE.md](SMOKE.md) | Smoke test — PLUGIN.PTP |
 <!-- /wiki:index -->
