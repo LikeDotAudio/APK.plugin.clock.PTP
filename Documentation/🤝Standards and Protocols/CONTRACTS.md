@@ -62,5 +62,12 @@ The binary is built on `apk-plugin-runner` (the `APK.plugin.SDK` repository). Th
 |---|---|---|---|---|
 | `AgentReport` (module `ptp`) | publish | no (QoS 0, restated) | `listening`, `partial` or `unavailable`, with the text of the transports that opened or failed, and the interface names | `SRC/src/agent.rs:183-228` |
 
+## Names in the source that are not contracts
+
+The source holds these names. Each one is not a contract, for the reason given.
+
+| Name | File and line | Why |
+|---|---|---|
+| `APK.audio/System/Protocols/ptp/Device/x-1-d0` | `SRC/src/agent.rs:756` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/ptp/Device/{clock_id}-{port}-d{domain}` |
 
 *Part of APK.audio. MIT Licence.*
