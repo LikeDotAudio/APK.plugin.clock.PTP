@@ -56,4 +56,11 @@ The binary is built on `apk-plugin-runner` (the `APK.plugin.SDK` repository). Th
 | Presence, retained | `APK.audio/Discovery/…/{deviceId}`: the status of each device | `DISCOVERY.Engine/SRC/RUNNER/src/presence/mod.rs:3` |
 | Device panels, retained | `APK.audio/System/Gui/Panels/<key>`, built from `gui/manifest.json` and its template | `DISCOVERY.Engine/SRC/RUNNER/src/panels.rs:92` |
 
+## Addition: agent state
+
+| Contract | Direction | Retained | Detail | Kept at |
+|---|---|---|---|---|
+| `AgentReport` (module `ptp`) | publish | no (QoS 0, restated) | `listening`, `partial` or `unavailable`, with the text of the transports that opened or failed, and the interface names | `SRC/src/agent.rs:183-228` |
+
+
 *Part of APK.audio. MIT Licence.*
